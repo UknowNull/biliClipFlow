@@ -222,7 +222,7 @@ pub fn run_compare(db: &Db, room_id: &str, task_id: i64, max_candidates: usize) 
             })
             .unwrap_or_default();
 
-        let located = locate_in_session(&competitor_text, segs);
+        let located = locate_in_session(&competitor_text, segs, row.duration_secs);
         let Some(range) = located else {
             items.push(ClipComparison {
                 competitor_clip_id: row.id,
@@ -618,4 +618,3 @@ mod tests {
         assert_eq!(voided, 1, "旧报告应标记作废");
     }
 }
-

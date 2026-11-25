@@ -49,6 +49,8 @@ export default function CompetitorCompareView({ anchor, task, onBack, onOpenClip
   const [advice, setAdvice] = useState({});
   // 正在双屏对比的条目
   const [detailItem, setDetailItem] = useState(null);
+  // 封面走本地代理：B站图片有防盗链，直接 <img src> 引远程地址会被拦
+  const [covers, setCovers] = useState({});
 
   const load = async () => {
     setLoading(true);
@@ -96,6 +98,36 @@ export default function CompetitorCompareView({ anchor, task, onBack, onOpenClip
       }));
     }, 300);
   };
+
+  // 报告出来后批量拉封面（并发，避免逐张串行卡顿）
+  const coverUrls = useMemo(
+    () =>
+      (report?.items || [])
+        .filter((item) => item.coverUrl)
+        .map((item) => [item.competitorClipId, item.coverUrl]),
+    [report],
+  );
+
+  useEffect(() => {
+    if (!coverUrls.length) return;
+    let cancelled = false;
+    void Promise.all(
+      coverUrls.map(async ([id, url]) => {
+        try {
+          const data = await invokeCommand("video_proxy_image", { url });
+          if (!cancelled && data) {
+            setCovers((prev) => ({ ...prev, [id]: data }));
+          }
+        } catch (error) {
+          // 单张失败不影响其他封面，控制台留痕便于排查
+          console.warn("cover load failed", id, error);
+        }
+      }),
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [coverUrls]);
 
   const items = useMemo(() => {
     const list = report?.items || [];
@@ -223,6 +255,7 @@ export default function CompetitorCompareView({ anchor, task, onBack, onOpenClip
               <CompareCard
                 key={item.competitorClipId}
                 item={item}
+                cover={covers[item.competitorClipId]}
                 advice={advice[item.competitorClipId]}
                 onGenerate={() => generateOne(item)}
                 onOpenClip={onOpenClip}
@@ -255,7 +288,7 @@ function SummaryCard({ label, value, sub, tone }) {
   );
 }
 
-function CompareCard({ item, advice, onGenerate, onOpenClip, onOpenDetail }) {
+function CompareCard({ item, cover, advice, onGenerate, onOpenClip, onOpenDetail }) {
   const meta = COVERAGE_META[item.coverage] || COVERAGE_META.SKIP;
   const layer = item.reasonLayer ? LAYER_META[item.reasonLayer] : null;
   const theirsDur = item.located ? item.located.end - item.located.start : item.durationSecs;
@@ -278,11 +311,11 @@ function CompareCard({ item, advice, onGenerate, onOpenClip, onOpenDetail }) {
     >
       <div className="flex gap-3 border-b border-black/5 bg-gradient-to-b from-[#fbfcfd] to-[#f8fafb] p-3">
         <div className="relative flex aspect-video w-[132px] flex-none items-center justify-center overflow-hidden rounded-lg bg-[linear-gradient(135deg,#dfe8ee,#c8d8e3)]">
-          {item.coverUrl ? (
-            <img src={item.coverUrl} alt="" className="h-full w-full object-cover" />
+          {cover ? (
+            <img src={cover} alt="" className="h-full w-full object-cover" />
           ) : (
             <span className="text-[9px] font-semibold uppercase tracking-wider text-[#7d95a5]">
-              封面
+              {item.coverUrl ? "封面加载中…" : "封面"}
             </span>
           )}
           <span className="absolute bottom-1 right-1 rounded bg-black/70 px-1 text-[9.5px] font-semibold text-white">

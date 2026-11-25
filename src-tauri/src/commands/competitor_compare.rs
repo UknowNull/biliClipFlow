@@ -114,12 +114,20 @@ fn is_punct(c: char) -> bool {
 }
 
 /// 保序字符覆盖率：needle 的字符按顺序出现在 haystack 中的比例。
-///
-/// 用保序覆盖而不是整句相似度，是因为主播每次说话措辞都会有出入，
-/// 但词序基本稳定；整句相似度会被语序微调大幅拉低分数。
 pub fn ordered_coverage(needle: &[char], haystack: &[char]) -> f64 {
-    if needle.is_empty() || haystack.is_empty() {
+    if needle.is_empty() {
         return 0.0;
+    }
+    ordered_hits(needle, haystack) as f64 / needle.len() as f64
+}
+
+/// needle 的字符按顺序出现在 haystack 中的个数。
+///
+/// 用保序匹配而不是整句相似度，是因为主播每次说话措辞都会有出入，
+/// 但词序基本稳定；整句相似度会被语序微调大幅拉低分数。
+fn ordered_hits(needle: &[char], haystack: &[char]) -> usize {
+    if needle.is_empty() || haystack.is_empty() {
+        return 0;
     }
     let mut cursor = 0usize;
     let mut hit = 0usize;
@@ -136,77 +144,88 @@ pub fn ordered_coverage(needle: &[char], haystack: &[char]) -> f64 {
             break;
         }
     }
-    hit as f64 / needle.len() as f64
+    hit
 }
 
-/// 匹配阈值：低于此值认为本场没有对应内容
-pub const LOCATE_THRESHOLD: f64 = 0.60;
+/// 匹配阈值。实测本主播同场次竞品得分 0.51~1.00、错场次 0.20~0.32，
+/// 取 0.40 留出两侧余量。
+pub const LOCATE_THRESHOLD: f64 = 0.40;
+/// 锚点字符数。太短区分度不够，太长则碎片段落拼不满
+const ANCHOR_LEN: usize = 25;
+/// 锚点滑动步长。取小值保证不跳过有效对齐位置
+const ANCHOR_STRIDE: usize = 8;
+/// 滑动窗口最多覆盖的秒数
+const WIN_SECS: f64 = 120.0;
 /// 判定「完全覆盖」的交并比阈值
 pub const FULL_IOU: f64 = 0.5;
 
-/// 在本场 ASR 段落里定位竞品文本。
+/// 在本场 ASR 段落里定位竞品文本，返回覆盖竞品完整时长的区间。
 ///
-/// 做法：把竞品全文拆成若干窗口，逐个窗口在本场段落上滑动匹配，
-/// 取覆盖率最高的连续段落区间作为定位结果。
+/// 分两步：
+/// 1. 短锚点滑窗找出竞品大致落在本场哪个位置（锚点短、抗识别噪声）
+/// 2. 从该位置出发，按**竞品视频时长**定窗口，取 LCS 相似度最高的区间
+///
+/// 不能只用短锚点定区间：25 个字只对应几秒语音，定位出来的区间远短于
+/// 竞品真实时长（实测竞品 100 秒、定位 5 秒），交并比因此全是 0，覆盖
+/// 判定失真。
+///
+/// 第 2 步用竞品视频时长而不是文本字数来约束窗口：字数随时间分布不均
+/// （有沉默、有连说），而竞品切出来的就是一段连续视频，时长本身就是
+/// 被切内容的准确长度。
+///
+/// `duration_secs` 未知（≤0）时退化为按字数估算。
 pub fn locate_in_session(
     competitor_text: &str,
     segments: &[(f64, f64, String)],
+    duration_secs: f64,
 ) -> Option<LocatedRange> {
     let needle = normalize_for_match(competitor_text);
     if needle.len() < 8 || segments.is_empty() {
         return None;
     }
-    // 用竞品文本的前 40 个字符做锚点，锚点命中再扩展整段
-    let anchor: Vec<char> = needle.iter().take(40).copied().collect();
 
-    let mut best: Option<(f64, usize)> = None;
-    for (idx, (_, _, text)) in segments.iter().enumerate() {
-        let hay = normalize_for_match(text);
-        let score = ordered_coverage(&anchor, &hay);
-        if best.map(|(s, _)| score > s).unwrap_or(true) {
-            best = Some((score, idx));
+    let normalized: Vec<Vec<char>> = segments
+        .iter()
+        .map(|(_, _, t)| normalize_for_match(t))
+        .collect();
+
+    // 第 1 步：短锚点粗定位。锚点短，对识别噪声和重复词不敏感，
+    // 用来回答「是不是本场的内容、大概在哪」。
+    let mut best: Option<(f64, usize, usize)> = None;
+    for anchor in split_anchors(&needle) {
+        if anchor.len() < 12 {
+            continue;
+        }
+        for start_idx in 0..segments.len() {
+            let mut joined: Vec<char> = Vec::new();
+            let window_end = segments[start_idx].0 + WIN_SECS;
+            for end_idx in start_idx..segments.len() {
+                if segments[end_idx].1 > window_end {
+                    break;
+                }
+                joined.extend_from_slice(&normalized[end_idx]);
+                if joined.len() < anchor.len() {
+                    continue;
+                }
+                if joined.len() > anchor.len() * 3 {
+                    break;
+                }
+                let score = dice(ordered_hits(&anchor, &joined), anchor.len() + joined.len());
+                if best.map(|(s, _, _)| score > s).unwrap_or(true) {
+                    best = Some((score, start_idx, end_idx));
+                }
+            }
         }
     }
-    let (score, idx) = best?;
+
+    let (score, hit_idx, _) = best?;
     if score < LOCATE_THRESHOLD {
         return None;
     }
 
-    // 从命中的段落向前后扩展，直到覆盖率不再提升
-    let mut lo = idx;
-    let mut hi = idx;
-    let mut current = score;
-    loop {
-        let mut improved = false;
-        if hi + 1 < segments.len() {
-            let joined: String = segments[lo..=hi + 1]
-                .iter()
-                .map(|(_, _, t)| t.as_str())
-                .collect::<Vec<_>>()
-                .join("");
-            let s = ordered_coverage(&anchor, &normalize_for_match(&joined));
-            if s > current {
-                current = s;
-                hi += 1;
-                improved = true;
-            }
-        }
-        if !improved && lo > 0 {
-            let joined: String = segments[lo - 1..=hi]
-                .iter()
-                .map(|(_, _, t)| t.as_str())
-                .collect::<Vec<_>>()
-                .join("");
-            let s = ordered_coverage(&anchor, &normalize_for_match(&joined));
-            if s > current {
-                current = s;
-                lo -= 1;
-            }
-        }
-        if !improved {
-            break;
-        }
-    }
+    // 第 2 步：以命中点为起点，按竞品视频时长定窗口。
+    // 竞品切的是连续一段，时长就是被切内容的准确长度，比按字数估算可靠。
+    let (lo, hi) = expand_to_span(&needle, &normalized, segments, hit_idx, duration_secs);
 
     Some(LocatedRange {
         start: segments[lo].0,
@@ -217,6 +236,222 @@ pub fn locate_in_session(
             .collect::<Vec<_>>()
             .join(" "),
     })
+}
+
+/// 从命中点附近找出「时长最接近竞品、内容顺序也对得上」的区间。
+///
+/// 用 LCS 而不是多重集重合打分：本场同一话题会反复提（「约谁玩什么游戏」
+/// 一场直播能说十几遍），按字符池重合打分时，话题相关但内容不同的片段
+/// 也能拿到高分，实测错误区间的 bag 得分反而高于正确区间。LCS 要求字符
+/// 按顺序出现，能把「聊了同一件事」和「就是这一句」区分开。
+///
+/// 搜索边界按**时长**而不是段数：本场段落长度差异极大（中位 8 字、最长
+/// 28 字），固定分段数在段落密集时覆盖的秒数不够，会产生一个只有几秒的
+/// 定位结果，交并比必然为 0。
+fn expand_to_span(
+    needle: &[char],
+    normalized: &[Vec<char>],
+    segments: &[(f64, f64, String)],
+    hit_idx: usize,
+    duration_secs: f64,
+) -> (usize, usize) {
+    // 窗口时长：有竞品视频时长就用它，否则按字数估算（约 5 字/秒）。
+    // 上限 1800s：候选数随时长线性增长、每候选的 bag 又随窗口线性增长，
+    // 整体接近平方。实测 3 小时的竞品单条要 200 秒以上，远超合理范围。
+    // 竞品切片通常是分钟级，超长视频按上限截断即可。
+    const MAX_TARGET_SECS: f64 = 1800.0;
+    let target_secs = if duration_secs > 0.0 {
+        duration_secs.min(MAX_TARGET_SECS)
+    } else {
+        (needle.len() as f64 / 5.0).clamp(5.0, MAX_TARGET_SECS)
+    };
+    // 允许 ±25% 浮动：切片有淡入淡出、竞品也可能多留几秒头尾
+    let min_secs = target_secs * 0.75;
+    let max_secs = target_secs * 1.25;
+
+    // 起点向前回溯：回溯超过窗口上限就停，不预设段数
+    let mut lo_bound = hit_idx;
+    while lo_bound > 0 && segments[hit_idx].0 - segments[lo_bound - 1].0 <= max_secs {
+        lo_bound -= 1;
+    }
+
+    // 候选生成：对命中点附近所有满足时长约束的区间，先算代价低的
+    // 「多重集重合」分（bag）作为 LCS 分的上界，留给后面做分支定界。
+    struct Cand {
+        bag: f64,
+        start: usize,
+        end: usize,
+    }
+    let mut cands: Vec<Cand> = Vec::new();
+    // 字符池复用：逐候选分配 128KB 会让预筛本身成为瓶颈
+    let mut pool = vec![0u16; 0x10000];
+    for start in lo_bound..=hit_idx {
+        // 增量拼接：joined 在 end 循环外声明，每轮只追加一段
+        let mut joined: Vec<char> = Vec::new();
+        for end in start..segments.len() {
+            joined.extend_from_slice(&normalized[end]);
+            let span = segments[end].1 - segments[start].0;
+            if span > max_secs {
+                break;
+            }
+            if span < min_secs {
+                continue;
+            }
+            let bag = dice(
+                bag_hits_reuse(needle, &joined, &mut pool),
+                needle.len() + joined.len(),
+            );
+            cands.push(Cand { bag, start, end });
+        }
+    }
+
+    // 按 bag 降序逐个精算，上界追平当前最优即可停——精确，不是近似截断。
+    //
+    // 依据：LCS(a,b) ≤ bag_hits(a,b)，bag 是同一候选 LCS 分的严格上界。
+    // 所以按 bag 降序扫描时，一旦 `cand.bag <= best_score`，后面所有候选
+    // 的 LCS 分都不可能超过已有最优，可以安全 break。
+    //
+    // 注意不能用「取 bag 前 K 个」代替：上界只保证最优候选自己的 bag 分
+    // 不低，不保证它能排进前 K（同分时排序会退化成按区间顺序截断）。
+    cands.sort_by(|a, b| b.bag.partial_cmp(&a.bag).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut best: Option<(f64, usize, usize)> = None;
+    // LCS 的 DP 缓冲区跨候选复用，避免每个候选重新分配
+    let mut lcs_prev: Vec<u16> = Vec::new();
+    let mut lcs_cur: Vec<u16> = Vec::new();
+    let mut joined_buf: Vec<char> = Vec::new();
+
+    for cand in cands.iter() {
+        if let Some((best_score, _, _)) = best {
+            if cand.bag <= best_score {
+                break;
+            }
+        }
+        joined_buf.clear();
+        for i in cand.start..=cand.end {
+            joined_buf.extend_from_slice(&normalized[i]);
+        }
+        let hits = lcs_len(needle, &joined_buf, &mut lcs_prev, &mut lcs_cur);
+        let score = dice(hits, needle.len() + joined_buf.len());
+        if best.map(|(s, _, _)| score > s).unwrap_or(true) {
+            best = Some((score, cand.start, cand.end));
+        }
+    }
+
+    // 极端情况下（时长约束下没有任何候选）退化为单段
+    best.map(|(_, s, e)| (s, e)).unwrap_or((hit_idx, hit_idx))
+}
+
+/// 最长公共子序列长度（滚动数组，O(len_a × len_b) 时间、O(len_b) 空间）。
+///
+/// 要求字符按顺序出现，比多重集重合更能区分「聊了同一话题」和
+/// 「就是这一句」。
+///
+/// `prev`/`cur` 由调用方复用：每候选重新分配两个 Vec 在分支定界里要
+/// 调用成百上千次，分配开销会盖过算法本身。用 u16 而不是 u32 —— LCS
+/// 值不会超过短串长度（实测最长约 900 字），u16 足够，且数组小一半
+/// 更容易留在 L1 缓存里。
+fn lcs_len(a: &[char], b: &[char], prev: &mut Vec<u16>, cur: &mut Vec<u16>) -> usize {
+    if a.is_empty() || b.is_empty() {
+        return 0;
+    }
+    // 长边放外层、短边做滚动数组
+    let (short, long) = if b.len() <= a.len() { (b, a) } else { (a, b) };
+    let width = short.len() + 1;
+    prev.clear();
+    prev.resize(width, 0);
+    cur.clear();
+    cur.resize(width, 0);
+    for &ca in long {
+        cur[0] = 0;
+        for (j, &cb) in short.iter().enumerate() {
+            cur[j + 1] = if ca == cb {
+                prev[j] + 1
+            } else {
+                prev[j + 1].max(cur[j])
+            };
+        }
+        std::mem::swap(prev, cur);
+    }
+    prev[short.len()] as usize
+}
+
+/// 多重集重合（复用外部缓冲区版本）。
+///
+/// 数学上 LCS(a,b) ≤ bag_hits(a,b)，所以它能给出 LCS 分的上界，
+/// 用于分支定界：按 bag 降序逐个算 LCS，上界追平当前最优即可停。
+///
+/// `pool` 由调用方复用，长度需为 0x10000（覆盖全部 BMP 字符），
+/// 函数内部只负责把用过的位置清零，避免每次分配 128KB。
+///
+/// 非 BMP 字符（如 emoji）统一落到一个哨兵桶：ASR 文本里极少出现，
+/// 但若直接跳过会破坏「bag ≥ LCS」的上界性质（跳过计数后 bag 可能
+/// 小于真实 LCS），分支定界就会提前停止、漏掉正确候选。
+fn bag_hits_reuse(needle: &[char], haystack: &[char], pool: &mut [u16]) -> usize {
+    if needle.is_empty() || haystack.is_empty() {
+        return 0;
+    }
+    // 哨兵桶放最后，所有非 BMP 字符共用一个计数位
+    const BMP: usize = 0xFFFF;
+    fn bucket_of(c: char) -> usize {
+        let idx = c as usize;
+        if idx < BMP {
+            idx
+        } else {
+            BMP
+        }
+    }
+    for &c in haystack {
+        let idx = bucket_of(c);
+        if pool[idx] < u16::MAX {
+            pool[idx] += 1;
+        }
+    }
+    let mut hits = 0;
+    for &c in needle {
+        let idx = bucket_of(c);
+        if pool[idx] > 0 {
+            pool[idx] -= 1;
+            hits += 1;
+        }
+    }
+    // 只清 haystack 里出现过的位置，比整块清零快得多
+    for &c in haystack {
+        pool[bucket_of(c)] = 0;
+    }
+    hits
+}
+
+
+/// 双向 Dice 系数：2×命中数 / 两段长度之和。
+///
+/// 命中数由保序匹配得出，两侧都参与分母，窗口里塞进无关内容会拉低得分。
+fn dice(hits: usize, len_sum: usize) -> f64 {
+    if len_sum == 0 {
+        return 0.0;
+    }
+    2.0 * hits as f64 / len_sum as f64
+}
+
+/// 把竞品文本切成一批候选锚点。
+///
+/// 按固定步长遍历全文，避免只取几个固定比例位置时全部落在噪声段上的问题。
+fn split_anchors(needle: &[char]) -> Vec<Vec<char>> {
+    let len = needle.len();
+    if len <= ANCHOR_LEN {
+        return vec![needle.to_vec()];
+    }
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < len {
+        let end = (pos + ANCHOR_LEN).min(len);
+        // 末尾可能不足一个锚点，只要不太短就保留
+        if end - pos >= ANCHOR_LEN / 2 {
+            out.push(needle[pos..end].to_vec());
+        }
+        pos += ANCHOR_STRIDE;
+    }
+    out
 }
 
 /// 某条本地切片（用于对比）
@@ -425,16 +660,61 @@ mod tests {
             (110.0, 120.0, "这话说出去就收不回来了".to_string()),
             (200.0, 210.0, "完全无关的内容".to_string()),
         ];
-        let located = locate_in_session("奶姐毒奶中科大考研，你包考不上的别考了", &segments)
+        let located = locate_in_session("奶姐毒奶中科大考研，你包考不上的别考了", &segments, 20.0)
             .expect("应能定位");
         assert!((located.start - 100.0).abs() < 1e-6);
         assert!(located.end >= 110.0);
     }
 
+    /// 竞品 ASR 常把一句话识别成重复好几遍（「我已经我已经我已经」），
+    /// 单向覆盖率会被这些重复词拖到阈值以下。用双向 Dice 才判得出来。
+    #[test]
+    fn locates_text_with_repeated_asr_noise() {
+        let segments = vec![
+            (0.0, 5.0, "好的谢谢你".to_string()),
+            (100.0, 106.0, "太好听了我已经我已经我已经摇起来了".to_string()),
+            (106.0, 110.0, "太享受了".to_string()),
+            (300.0, 305.0, "毫不相关的一句话".to_string()),
+        ];
+        let competitor = "听了我已经我已经我已经我已经我已经摇起来了我已经 太享受了";
+        let located = locate_in_session(competitor, &segments, 15.0).expect("重复词不该导致失败");
+        assert!((located.start - 100.0).abs() < 1e-6, "应定位到 100s 那段");
+    }
+
+    /// 定位区间的长度要接近竞品视频时长。
+    ///
+    /// 短锚点只能回答「在哪」，回答不了「多长」。若不按时长扩展窗口，
+    /// 竞品 100 秒只定位出几秒，交并比必然为 0，覆盖判定全部失真。
+    #[test]
+    fn located_span_matches_competitor_duration() {
+        // 60 段、每段 2 秒、共 120 秒的连续内容
+        let segments: Vec<(f64, f64, String)> = (0..60)
+            .map(|i| {
+                let start = i as f64 * 2.0;
+                (start, start + 2.0, format!("第{}句话这里有点内容", i))
+            })
+            .collect();
+        let competitor: String = segments.iter().map(|(_, _, t)| t.as_str()).collect::<Vec<_>>().join("");
+
+        let located = locate_in_session(&competitor, &segments, 120.0).expect("应能定位");
+        let span = located.end - located.start;
+        assert!(
+            (span - 120.0).abs() < 24.0,
+            "定位区间应接近竞品时长 120s，实际 {span}s"
+        );
+    }
+
+
     #[test]
     fn returns_none_when_content_absent() {
-        let segments = vec![(10.0, 15.0, "今天我们来聊点别的".to_string())];
-        assert!(locate_in_session("奶姐毒奶中科大考研", &segments).is_none());
+        let segments = vec![
+            (10.0, 15.0, "今天我们来聊点别的".to_string()),
+            (100.0, 105.0, "随便说点什么".to_string()),
+        ];
+        // 用足够长的文本，确保不是「太短产不出锚点」而是「内容确实不存在」
+        let absent = "奶姐毒奶中科大考研你包考不上的别考了赶紧去复读吧";
+        assert!(absent.chars().count() > 20, "测试文本要够长才有区分力");
+        assert!(locate_in_session(absent, &segments, 20.0).is_none());
     }
 
     #[test]

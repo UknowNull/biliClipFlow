@@ -388,6 +388,10 @@ impl Db {
             [],
         );
         let _ = conn.execute("ALTER TABLE baidu_sync_task ADD COLUMN baidu_uid TEXT", []);
+        // 早期版本给 competitor_compare.task_id 建过无条件唯一索引，
+        // 会让「历史 VOID + 新 DONE」共存时报 UNIQUE 冲突。有效报告的唯一性
+        // 已由 idx_competitor_compare_task_done 保证，这个索引必须删掉。
+        let _ = conn.execute("DROP INDEX IF EXISTS idx_competitor_compare_task", []);
         conn.execute_batch(include_str!("db/schema.sql"))?;
         let _ = conn.execute(
       "INSERT OR IGNORE INTO app_settings (key, value, updated_at) VALUES ('active_bilibili_uid', '', datetime('now'))",
