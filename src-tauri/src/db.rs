@@ -388,11 +388,26 @@ impl Db {
             [],
         );
         let _ = conn.execute("ALTER TABLE baidu_sync_task ADD COLUMN baidu_uid TEXT", []);
+        // 合并视频应切出的分P数。存量库没有这列时补上，再由分段明细回填。
+        let _ = conn.execute(
+            "ALTER TABLE merged_video ADD COLUMN part_count INTEGER DEFAULT 0",
+            [],
+        );
         // 早期版本给 competitor_compare.task_id 建过无条件唯一索引，
         // 会让「历史 VOID + 新 DONE」共存时报 UNIQUE 冲突。有效报告的唯一性
         // 已由 idx_competitor_compare_task_done 保证，这个索引必须删掉。
         let _ = conn.execute("DROP INDEX IF EXISTS idx_competitor_compare_task", []);
         conn.execute_batch(include_str!("db/schema.sql"))?;
+        // 回填合并视频的分P数：历史数据只把「绑定了几个分P」记在分段明细的
+        // 行数里，补成独立字段后，即使明细被重新投稿清空也能保持分P结构。
+        let _ = conn.execute(
+            "UPDATE merged_video SET part_count = ( \
+               SELECT COUNT(*) FROM task_output_segment s \
+               WHERE s.task_id = merged_video.task_id AND s.merged_id = merged_video.id \
+             ) \
+             WHERE COALESCE(part_count, 0) = 0",
+            [],
+        );
         let _ = conn.execute(
       "INSERT OR IGNORE INTO app_settings (key, value, updated_at) VALUES ('active_bilibili_uid', '', datetime('now'))",
       [],

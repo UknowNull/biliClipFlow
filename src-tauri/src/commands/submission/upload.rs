@@ -1666,10 +1666,48 @@ pub(super) async fn upload_output_segments_with_worker_pool(
         return Err("存在分段上传失败，请重试失败分P".to_string());
     }
 
+    // 分段明细可能指向已被清理的文件（例如重新投稿只重建了部分合并视频）。
+    // 这些「孤儿记录」必须先删掉：否则上传从序号最小的开始，第一条就报
+    // 「分段文件不存在」，整个投稿直接失败，后面真实存在的分段永远传不到。
+    // 不能只从队列里跳过——它们仍是 PENDING，会让「分段未全部上传」校验
+    // 永远不通过，任务卡死。
+    let orphan_segments: Vec<String> = detail
+        .output_segments
+        .iter()
+        .filter(|segment| segment.upload_status != "SUCCESS")
+        .filter(|segment| {
+            let path = segment.segment_file_path.trim();
+            path.is_empty() || !std::path::Path::new(path).exists()
+        })
+        .map(|segment| segment.segment_id.clone())
+        .collect();
+    if !orphan_segments.is_empty() {
+        append_log(
+            &submission_context.app_log_path,
+            &format!(
+                "submission_upload_drop_orphan_segments task_id={} count={}",
+                task_id,
+                orphan_segments.len()
+            ),
+        );
+        submission_context
+            .db
+            .with_conn(|conn| {
+                for segment_id in &orphan_segments {
+                    conn.execute(
+                        "DELETE FROM task_output_segment WHERE segment_id = ?1",
+                        [segment_id],
+                    )?;
+                }
+                Ok(())
+            })
+            .map_err(|err| format!("清理失效分段记录失败: {}", err))?;
+    }
     let mut pending_queue: VecDeque<String> = detail
         .output_segments
         .iter()
         .filter(|segment| segment.upload_status != "SUCCESS")
+        .filter(|segment| !orphan_segments.contains(&segment.segment_id))
         .map(|segment| segment.segment_id.clone())
         .collect();
     let mut active_uploads = FuturesUnordered::new();

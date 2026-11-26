@@ -121,6 +121,9 @@ CREATE TABLE IF NOT EXISTS merged_video (
   upload_uri TEXT,
   upload_chunk_size INTEGER DEFAULT 0,
   upload_last_part_index INTEGER DEFAULT 0,
+  -- 该合并视频应切出的分P数。独立存储而不是数 task_output_segment 的行：
+  -- 重新投稿会整体清空分段明细，靠行数记录「绑定了几个分P」会跟着丢失。
+  part_count INTEGER DEFAULT 0,
   create_time TEXT NOT NULL,
   update_time TEXT NOT NULL,
   FOREIGN KEY (task_id) REFERENCES submission_task (task_id) ON DELETE CASCADE

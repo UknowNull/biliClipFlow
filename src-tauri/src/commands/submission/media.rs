@@ -762,9 +762,8 @@ pub fn submission_reorder_merged_videos(
     if task_id.is_empty() {
         return ApiResponse::error("任务ID不能为空");
     }
-    if let Err(err) = ensure_editable_status(&context, &task_id) {
-        return ApiResponse::error(err);
-    }
+    // 排序只改本地 sort_order，不影响已投稿内容，因此不要求任务已 COMPLETED：
+    // 失败/待投稿的任务同样需要调整分 P 顺序。
     let current_bilibili_uid = match require_current_bilibili_uid(&state) {
         Ok(value) => value,
         Err(err) => return ApiResponse::error(err),
@@ -1473,25 +1472,6 @@ pub(super) fn load_merged_source_paths(
         .collect())
 }
 
-pub(super) fn collect_sources_for_merge_all(
-    context: &SubmissionContext,
-    task_id: &str,
-    merged_videos: &[MergedVideoRecord],
-) -> Vec<ClipSource> {
-    let mut sources = Vec::new();
-    for merged in merged_videos {
-        if let Ok(mut merged_sources) = load_merged_source_clips(context, task_id, merged.id) {
-            sources.append(&mut merged_sources);
-        }
-    }
-    if sources.is_empty() {
-        if let Ok(fallback) = load_source_videos(context, task_id) {
-            return normalize_binding_sources(fallback);
-        }
-    }
-    normalize_binding_sources(sources)
-}
-
 pub(super) fn merged_display_name(merged: &MergedVideoRecord) -> String {
     if let Some(name) = merged
         .file_name
@@ -1573,36 +1553,6 @@ pub(super) fn recreate_selected_merged_video_record(
         save_merged_source_bindings(context, task_id, new_merged_id, &sources)?;
     }
     Ok(new_merged_id)
-}
-
-pub(super) fn delete_merged_records_by_ids(
-    context: &SubmissionContext,
-    task_id: &str,
-    merged_ids: &[i64],
-) -> Result<(), String> {
-    if merged_ids.is_empty() {
-        return Ok(());
-    }
-    context
-        .db
-        .with_conn(|conn| {
-            for merged_id in merged_ids {
-                conn.execute(
-                    "DELETE FROM task_output_segment WHERE task_id = ?1 AND merged_id = ?2",
-                    (task_id, merged_id),
-                )?;
-                conn.execute(
-                    "DELETE FROM merged_source_video WHERE task_id = ?1 AND merged_id = ?2",
-                    (task_id, merged_id),
-                )?;
-                conn.execute(
-                    "DELETE FROM merged_video WHERE task_id = ?1 AND id = ?2",
-                    (task_id, merged_id),
-                )?;
-            }
-            Ok(())
-        })
-        .map_err(|err| err.to_string())
 }
 
 pub(super) fn save_video_clips(
@@ -2291,7 +2241,9 @@ pub(super) fn replace_segments_for_merged(
     let (start_order, old_count, end_order) = match range {
         Some((min_order, max_order, count)) => (min_order, count, max_order),
         None => {
-            let (existing_count, _max_order) = load_output_segment_stats(context, task_id)?;
+            // 该合并视频还没有分段行（历史上分段失败过、或编辑时删过）。
+            // 直接追加到末尾，而不是报错——否则整批重新分段都会卡在这一步。
+            let (existing_count, max_order) = load_output_segment_stats(context, task_id)?;
             if existing_count == 0 {
                 return save_output_segments(
                     context,
@@ -2301,7 +2253,16 @@ pub(super) fn replace_segments_for_merged(
                     segment_prefix,
                 );
             }
-            return Err("未找到合并视频对应的分段范围".to_string());
+            let start = max_order + 1;
+            return append_output_segments(
+                context,
+                task_id,
+                outputs,
+                Some(merged_id),
+                segment_prefix,
+                start,
+                start.max(1) as usize,
+            );
         }
     };
     let name_start_index = if start_order > 0 {
@@ -2388,17 +2349,6 @@ pub(super) fn build_merge_output_path(workflow_dir: &Path, task_id: &str) -> Pat
     workflow_dir
         .join("merge")
         .join(format!("{}_merged_{}.mp4", task, stamp))
-}
-
-pub(super) fn build_merge_output_path_for_task(workflow_dir: &Path, task: &SubmissionTaskRecord) -> PathBuf {
-    if task.baidu_sync_enabled {
-        return build_merge_output_path_with_remote_name(
-            workflow_dir,
-            task.baidu_sync_filename.as_deref(),
-            &task.task_id,
-        );
-    }
-    build_merge_output_path(workflow_dir, &task.task_id)
 }
 
 pub(super) fn build_merge_output_path_for_task_id(

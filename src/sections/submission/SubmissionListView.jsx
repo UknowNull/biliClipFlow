@@ -2586,6 +2586,12 @@ export default function SubmissionListView({
                   </div>
                 ) : null}
                 <div className="mt-4 space-y-3 text-sm text-[var(--ink)]">
+                  {repostMergedVideos.length > 1 ? (
+                    <div className="rounded-lg border border-[rgba(31,79,184,0.25)] bg-[#EEF3FF] px-3 py-2 text-xs leading-relaxed text-[#1F4FB8]">
+                      该任务包含 {repostMergedVideos.length} 个合并视频。选择「全部重新投稿」会下载全部分段并各自按原分P数重新分段；
+                      选择「指定合并视频」只处理选中的那个，覆盖它对应的分P，其他分P保持不变。
+                    </div>
+                  ) : null}
                   <div className="space-y-2">
                     <div className="text-xs text-[var(--muted)]">重新投稿模式</div>
                     <label className="flex items-center gap-2">
@@ -2602,7 +2608,7 @@ export default function SubmissionListView({
                         checked={repostMode === "MERGE_ALL"}
                         onChange={() => setRepostMode("MERGE_ALL")}
                       />
-                      <span>合并全部合并视频</span>
+                      <span>全部重新投稿（下载全部合并视频，各自按原分P数分段）</span>
                     </label>
                     <label className="flex items-center gap-2">
                       <input

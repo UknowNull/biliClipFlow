@@ -1026,6 +1026,104 @@ pub fn segment_file_with_options(
     Ok(outputs)
 }
 
+/// 把视频**等分**成正好 `part_count` 段。
+///
+/// 和 `segment_file_with_options` 的区别：那个按固定秒数切，段数由
+/// 「总时长 ÷ 秒数」决定，改参数就会改变段数；这里反过来，段数由调用方
+/// 指定（来自合并视频绑定过的分P数），每段时长 = 总时长 / 段数，
+/// 保证切出来正好是这个数量，分P结构不会因为参数变动而错位。
+///
+/// 最后一段按剩余时长收尾，避免浮点误差导致少切或多切一段。
+pub fn segment_file_into_parts(
+    input_path: &Path,
+    output_dir: &Path,
+    part_count: usize,
+    prefer_precise_copy: bool,
+    force_transcode: bool,
+) -> Result<Vec<PathBuf>, String> {
+    if part_count == 0 {
+        return Err("分段数量必须大于 0".to_string());
+    }
+    let metadata = fs::metadata(input_path).map_err(|err| {
+        format!(
+            "segment_input_missing path={} err={}",
+            input_path.to_string_lossy(),
+            err
+        )
+    })?;
+    if !metadata.is_file() || metadata.len() == 0 {
+        return Err(format!(
+            "segment_input_invalid path={}",
+            input_path.to_string_lossy()
+        ));
+    }
+    let total_duration = probe_duration_seconds(input_path)
+        .map_err(|err| format!("segment_input_unreadable path={} err={}", input_path.to_string_lossy(), err))?;
+    if total_duration <= 0.0 {
+        return Err("视频时长无效，无法分段".to_string());
+    }
+    fs::create_dir_all(output_dir)
+        .map_err(|err| format!("Failed to create segment dir: {}", err))?;
+
+    let per_part = total_duration / part_count as f64;
+    let mut outputs = Vec::with_capacity(part_count);
+    for index in 0..part_count {
+        let start_seconds = per_part * index as f64;
+        // 最后一段直接取剩余时长，吸收前面的浮点误差
+        let current_duration = if index + 1 == part_count {
+            total_duration - start_seconds
+        } else {
+            per_part
+        };
+        if current_duration <= 0.0 {
+            return Err(format!("第 {} 段时长无效", index + 1));
+        }
+        let output_path = output_dir.join(format!("part_{:03}.mp4", index));
+        if force_transcode {
+            segment_single_transcode(
+                input_path,
+                &output_path,
+                start_seconds,
+                current_duration,
+                TranscodeProfile::ClipAndMergeClean,
+            )?;
+        } else {
+            let primary = if prefer_precise_copy {
+                SegmentCopyMode::Precise
+            } else {
+                SegmentCopyMode::Fast
+            };
+            let secondary = if primary == SegmentCopyMode::Precise {
+                SegmentCopyMode::Fast
+            } else {
+                SegmentCopyMode::Precise
+            };
+            let mut failures = Vec::new();
+            let mut ok = false;
+            for mode in [primary, secondary] {
+                match segment_single_copy(mode, input_path, &output_path, start_seconds, current_duration) {
+                    Ok(_) if output_path.exists() => {
+                        ok = true;
+                        break;
+                    }
+                    Ok(_) => failures.push("copy_output_missing".to_string()),
+                    Err(err) => failures.push(err),
+                }
+                let _ = fs::remove_file(&output_path);
+            }
+            if !ok {
+                return Err(format!(
+                    "第 {} 段切分失败: {}",
+                    index + 1,
+                    failures.join(" | ")
+                ));
+            }
+        }
+        outputs.push(output_path);
+    }
+    Ok(outputs)
+}
+
 fn clip_single(
     source: &ClipSource,
     output_path: &Path,
