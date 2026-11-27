@@ -1777,6 +1777,73 @@ export default function SubmissionListView({
     return Math.ceil(duration / segmentSeconds);
   };
 
+  /**
+   * 重新分段模式下「预计分段数」要统计的合并视频集合。
+   *
+   * 「合并全部合并视频」会对每个合并视频各自分段再拼成一个投稿，
+   * 所以总段数是各自段数之和，不能只算当前选中的那一个——
+   * 原来这里只取 resegmentVideoSeconds（单个），选「全部」时提示严重偏小。
+   */
+  const resegmentCountMergedIds = () => {
+    if (resegmentMode !== "SPECIFIED") {
+      return resegmentMergedVideos.map((item) => String(item?.id || "")).filter(Boolean);
+    }
+    return resegmentMergedId ? [String(resegmentMergedId)] : [];
+  };
+
+  // 各合并视频的时长缓存（id → 秒），避免每次改分段时长都重新探测
+  const [resegmentDurations, setResegmentDurations] = useState({});
+  useEffect(() => {
+    if (!resegmentOpen) return;
+    const ids = resegmentCountMergedIds();
+    const missing = resegmentMergedVideos.filter((item) => {
+      const id = String(item?.id || "");
+      return id && ids.includes(id) && !(resegmentDurations[id] > 0) && item?.videoPath;
+    });
+    if (!missing.length) return;
+    let cancelled = false;
+    void (async () => {
+      const next = {};
+      for (const item of missing) {
+        try {
+          const duration = await invokeCommand("video_duration", { path: item.videoPath });
+          const seconds = Number(duration);
+          if (Number.isFinite(seconds) && seconds > 0) {
+            next[String(item.id)] = seconds;
+          }
+        } catch {
+          // 单个视频探测失败不影响其他
+        }
+      }
+      if (!cancelled && Object.keys(next).length) {
+        setResegmentDurations((prev) => ({ ...prev, ...next }));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [resegmentOpen, resegmentMode, resegmentMergedId, resegmentMergedVideos]);
+
+  /** 「合并全部」时累加所有合并视频的段数 */
+  const resolveResegmentTotalCount = (segmentSecondsValue) => {
+    const ids = resegmentCountMergedIds();
+    if (!ids.length) return null;
+    let total = 0;
+    for (const id of ids) {
+      const seconds =
+        resegmentDurations[id] > 0
+          ? resegmentDurations[id]
+          : String(id) === String(resegmentMergedId)
+            ? resegmentVideoSeconds
+            : 0;
+      const count = resolveResegmentCount(seconds, segmentSecondsValue);
+      if (count == null) return null;
+      total += count;
+    }
+    return total;
+  };
+
   const totalPages = Math.max(1, Math.ceil(totalTasks / pageSize));
 
   const currentPageTaskIds = tasks
@@ -2541,10 +2608,7 @@ export default function SubmissionListView({
                   <div className="space-y-1">
                     <div className="text-xs text-[var(--muted)]">预计分段数</div>
                     <div className="rounded-lg border border-black/10 bg-black/5 px-3 py-2">
-                      {resolveResegmentCount(
-                        resegmentVideoSeconds,
-                        resegmentSeconds,
-                      ) ?? "-"}
+                      {resolveResegmentTotalCount(resegmentSeconds) ?? "-"}
                     </div>
                   </div>
                 </div>
