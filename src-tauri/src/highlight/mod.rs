@@ -183,12 +183,23 @@ async fn run_task_guarded(ctx: &Arc<ClipContext>, task_id: i64) {
 /// 切片任务完成后触发竞品对比。
 /// 没有竞品、或竞品都还没转写完成时直接跳过，不报错。
 async fn trigger_competitor_compare(ctx: &Arc<ClipContext>, task_id: i64) {
-    // 本场是否有已就绪的竞品切片
+    // 本场是否有已就绪的竞品切片。
+    // 不能按 task_id 精确匹配：同一场直播录制中会产生多条渐进式切片任务
+    // （分段 1→4→21→28 递增），竞品可能归属到较早的那条，而当前任务绑定
+    // 的是最新一条，精确匹配会查到 0，白白跳过对比。
     let ready: i64 = ctx
         .db
         .with_conn(|conn| {
             conn.query_row(
-                "SELECT COUNT(*) FROM competitor_clip WHERE task_id = ?1 AND status = 'DONE'",
+                "SELECT COUNT(DISTINCT c.id) FROM competitor_clip c \
+                 JOIN live_clip_task t2 ON t2.id = c.task_id \
+                 JOIN json_each(t2.record_ids) j2 \
+                 WHERE c.status = 'DONE' \
+                   AND j2.value IN ( \
+                     SELECT CAST(j.value AS INTEGER) \
+                     FROM live_clip_task t JOIN json_each(t.record_ids) j \
+                     WHERE t.id = ?1 \
+                   )",
                 [task_id],
                 |r| r.get(0),
             )

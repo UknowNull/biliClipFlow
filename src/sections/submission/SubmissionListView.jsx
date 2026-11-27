@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   buildMergeItemsFromSources,
   canConfirmRemoteMissing,
@@ -191,11 +191,63 @@ export default function SubmissionListView({
 
   const [resegmentVideoSeconds, setResegmentVideoSeconds] = useState(0);
 
+  // 各合并视频的时长缓存（id → 秒）。「合并全部」模式下要累加每个视频的
+  // 段数，需要拿到全部时长；缓存避免改分段参数时重复探测。
+  const [resegmentDurations, setResegmentDurations] = useState({});
+
+
   const [resegmentMode, setResegmentMode] = useState("SPECIFIED");
 
   const [resegmentMergedVideos, setResegmentMergedVideos] = useState([]);
 
   const [resegmentMergedId, setResegmentMergedId] = useState("");
+
+  // 「合并全部」模式下要累加每个合并视频各自的段数，需要全部时长。
+  // 逐个探测并缓存，避免用户改分段时长时反复探测。
+  useEffect(() => {
+    if (!resegmentOpen) return;
+    const targets = Array.isArray(resegmentMergedVideos) ? resegmentMergedVideos : [];
+    const ids =
+      resegmentMode === "SPECIFIED"
+        ? resegmentMergedId
+          ? [String(resegmentMergedId)]
+          : []
+        : targets.map((item) => String(item?.id || "")).filter(Boolean);
+    if (!ids.length) return;
+    const missing = targets.filter((item) => {
+      const id = String(item?.id || "");
+      return id && ids.includes(id) && !(resegmentDurations[id] > 0) && item?.videoPath;
+    });
+    if (!missing.length) return;
+    let cancelled = false;
+    void (async () => {
+      const next = {};
+      for (const item of missing) {
+        try {
+          const duration = await invokeCommand("video_duration", { path: item.videoPath });
+          const seconds = Number(duration);
+          if (Number.isFinite(seconds) && seconds > 0) {
+            next[String(item.id)] = seconds;
+          }
+        } catch {
+          // 单个视频探测失败不影响其他
+        }
+      }
+      if (!cancelled && Object.keys(next).length) {
+        setResegmentDurations((prev) => ({ ...prev, ...next }));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    resegmentOpen,
+    resegmentMode,
+    resegmentMergedId,
+    resegmentMergedVideos,
+    resegmentDurations,
+  ]);
 
   const [resegmentIntegrateCurrent, setResegmentIntegrateCurrent] = useState(false);
 
@@ -1786,44 +1838,13 @@ export default function SubmissionListView({
    */
   const resegmentCountMergedIds = () => {
     if (resegmentMode !== "SPECIFIED") {
-      return resegmentMergedVideos.map((item) => String(item?.id || "")).filter(Boolean);
+      return (Array.isArray(resegmentMergedVideos) ? resegmentMergedVideos : [])
+        .map((item) => String(item?.id || ""))
+        .filter(Boolean);
     }
     return resegmentMergedId ? [String(resegmentMergedId)] : [];
   };
 
-  // 各合并视频的时长缓存（id → 秒），避免每次改分段时长都重新探测
-  const [resegmentDurations, setResegmentDurations] = useState({});
-  useEffect(() => {
-    if (!resegmentOpen) return;
-    const ids = resegmentCountMergedIds();
-    const missing = resegmentMergedVideos.filter((item) => {
-      const id = String(item?.id || "");
-      return id && ids.includes(id) && !(resegmentDurations[id] > 0) && item?.videoPath;
-    });
-    if (!missing.length) return;
-    let cancelled = false;
-    void (async () => {
-      const next = {};
-      for (const item of missing) {
-        try {
-          const duration = await invokeCommand("video_duration", { path: item.videoPath });
-          const seconds = Number(duration);
-          if (Number.isFinite(seconds) && seconds > 0) {
-            next[String(item.id)] = seconds;
-          }
-        } catch {
-          // 单个视频探测失败不影响其他
-        }
-      }
-      if (!cancelled && Object.keys(next).length) {
-        setResegmentDurations((prev) => ({ ...prev, ...next }));
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [resegmentOpen, resegmentMode, resegmentMergedId, resegmentMergedVideos]);
 
   /** 「合并全部」时累加所有合并视频的段数 */
   const resolveResegmentTotalCount = (segmentSecondsValue) => {
@@ -1831,9 +1852,10 @@ export default function SubmissionListView({
     if (!ids.length) return null;
     let total = 0;
     for (const id of ids) {
+      const cached = resegmentDurations?.[id];
       const seconds =
-        resegmentDurations[id] > 0
-          ? resegmentDurations[id]
+        cached > 0
+          ? cached
           : String(id) === String(resegmentMergedId)
             ? resegmentVideoSeconds
             : 0;
