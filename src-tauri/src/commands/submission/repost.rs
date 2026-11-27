@@ -4192,8 +4192,10 @@ pub async fn submission_resegment(
                 fallback_to_source_download = true;
                 break;
             }
-            let part_count = resolve_merged_part_count(&context, &task_id, merged.id)?;
-            merge_inputs.push((merged.id, path_buf, part_count));
+            // 重新分段要按**新的分段时长**重切，不能用 part_count：
+            // 用户点「重新分段」并改了时长，就是想切成不同粒度（比如更碎），
+            // 沿用旧的 part_count 会把新参数完全忽略，切出来和原来一样。
+            merge_inputs.push((merged.id, path_buf, 0));
         }
         if fallback_to_source_download {
             return handle_repost_missing_assets(
