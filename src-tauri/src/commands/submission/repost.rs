@@ -717,16 +717,44 @@ pub async fn submission_repost(
         // 每个合并视频各自分段，而不是先把它们拼成一个再切：
         // 拼接后按固定时长切会切断原有分P边界，分P结构就和已投稿的对不上。
         // 段数优先取 part_count（该合并视频绑定过的分P数），缺失时才用固定时长切。
+        //
+        // 缺失的合并视频要一次性全部排队下载：原来遇到第一个缺失就返回，
+        // 其余的永远不会被建任务，续跑时又因「任务数==完成数」误判为就绪，
+        // 任务就永久卡在分段中。
+        let missing: Vec<&MergedVideoRecord> = merge_all_list
+            .iter()
+            .filter(|merged| {
+                let path = merged.video_path.clone().unwrap_or_default();
+                path.trim().is_empty() || !PathBuf::from(&path).exists()
+            })
+            .collect();
+        if !missing.is_empty() {
+            let (queued, blocked) = queue_restore_for_missing_merged(
+                &context,
+                &state.app_log_path,
+                &workflow_config,
+                &task_id,
+                integrate_current_bvid,
+                &missing,
+            )
+            .await?;
+            if !blocked.is_empty() {
+                return Ok(ApiResponse::error(format!(
+                    "以下合并视频缺失且无法从网盘恢复：{}",
+                    blocked.join("、")
+                )));
+            }
+            if queued > 0 {
+                return Ok(ApiResponse::success(format!(
+                    "{} 个合并视频缺失，已创建网盘下载任务，下载完成后自动重新投稿",
+                    queued
+                )));
+            }
+        }
         let mut merge_inputs: Vec<(i64, PathBuf, usize)> = Vec::with_capacity(merge_all_list.len());
         for merged in &merge_all_list {
             let path = merged.video_path.clone().unwrap_or_default();
-            if path.trim().is_empty() {
-                return Ok(ApiResponse::error("合并视频路径为空"));
-            }
             let path_buf = PathBuf::from(path);
-            if !path_buf.exists() {
-                return Ok(ApiResponse::error("合并视频文件不存在"));
-            }
             let part_count = resolve_merged_part_count(&context, &task_id, merged.id)?;
             merge_inputs.push((merged.id, path_buf, part_count));
         }
@@ -2006,6 +2034,77 @@ pub(super) fn ensure_remote_restore_relation(
     .map_err(|err| err.to_string())
 }
 
+/// 为一批缺失的合并视频批量创建网盘下载任务。
+///
+/// 必须批量：原来的调用点是「遇到第一个缺失就建任务并 return」，
+/// 多个合并视频同时缺失时只会建一个，其余要等下一轮续跑才被发现；
+/// 而续跑又因为「已建任务数 == 完成数」误判为「全部就绪」，直接卡死。
+///
+/// `sources_ready` 为真时还要先重置工作流，让它进入等待下载状态，
+/// 下载完成后由 `resume_reprocess_after_baidu_restore` 自动续跑。
+///
+/// 返回：(已排队的数量, 无法自动恢复的显示名列表)。
+pub(super) async fn queue_restore_for_missing_merged(
+    context: &SubmissionContext,
+    app_log_path: &PathBuf,
+    workflow_config: &serde_json::Value,
+    task_id: &str,
+    integrate_current_bvid: bool,
+    merged_videos: &[&MergedVideoRecord],
+) -> Result<(usize, Vec<String>), String> {
+    let workflow_type = if integrate_current_bvid {
+        "VIDEO_UPDATE"
+    } else {
+        "VIDEO_SUBMISSION"
+    };
+    let base_dir = resolve_submission_base_dir(context, task_id);
+    let mut queued = 0usize;
+    let mut blocked = Vec::new();
+    for merged in merged_videos {
+        let path = merged.video_path.clone().unwrap_or_default();
+        if !path.trim().is_empty() && PathBuf::from(&path).exists() {
+            continue;
+        }
+        match try_restore_merged_from_baidu(context, app_log_path, merged, &base_dir).await? {
+            BaiduRestoreResult::Ready(restored) => {
+                append_log(
+                    app_log_path,
+                    &format!(
+                        "submission_merged_restored_inline merged_id={} path={}",
+                        merged.id,
+                        restored.to_string_lossy()
+                    ),
+                );
+            }
+            BaiduRestoreResult::Queued => {
+                queued += 1;
+                append_log(
+                    app_log_path,
+                    &format!(
+                        "submission_merged_restore_queued merged_id={} name={}",
+                        merged.id,
+                        merged_display_name(merged)
+                    ),
+                );
+            }
+            BaiduRestoreResult::NotBound => {
+                blocked.push(merged_display_name(merged));
+            }
+        }
+    }
+    if queued > 0 {
+        prepare_workflow_for_baidu_restore(
+            context,
+            app_log_path,
+            task_id,
+            workflow_config,
+            workflow_type,
+            !integrate_current_bvid,
+        )?;
+    }
+    Ok((queued, blocked))
+}
+
 pub(super) async fn try_restore_merged_from_baidu(
     context: &SubmissionContext,
     app_log_path: &PathBuf,
@@ -3111,14 +3210,52 @@ pub(super) async fn resume_repost_after_restore(
             if merged_videos.is_empty() {
                 return Err("未找到合并视频".to_string());
             }
+            // 续跑时若有合并视频仍缺失，要把剩下的全部补排队下载，
+            // 不能直接返回错误——原来的实现在这里 return Err 且不打日志，
+            // 任务就永久停在「分段中」，用户看不出卡在哪。
+            let missing: Vec<&MergedVideoRecord> = merged_videos
+                .iter()
+                .filter(|merged| {
+                    let path = merged.video_path.clone().unwrap_or_default();
+                    path.trim().is_empty() || !PathBuf::from(&path).exists()
+                })
+                .collect();
+            if !missing.is_empty() {
+                let config = load_latest_workflow_config(context, task_id)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(serde_json::json!({}));
+                let (queued, blocked) = queue_restore_for_missing_merged(
+                    context,
+                    app_log_path,
+                    &config,
+                    task_id,
+                    integrate_current_bvid,
+                    &missing,
+                )
+                .await?;
+                if !blocked.is_empty() {
+                    return Err(format!(
+                        "以下合并视频缺失且无法从网盘恢复：{}",
+                        blocked.join("、")
+                    ));
+                }
+                if queued > 0 {
+                    append_log(
+                        app_log_path,
+                        &format!(
+                            "submission_repost_restore_requeued task_id={} queued={}",
+                            task_id, queued
+                        ),
+                    );
+                    return Ok(());
+                }
+            }
             // 每个合并视频各自分段：段数取 part_count（绑定过的分P数）
             let mut merge_inputs: Vec<(i64, PathBuf, usize)> =
                 Vec::with_capacity(merged_videos.len());
             for merged in &merged_videos {
                 let path = merged.video_path.clone().unwrap_or_default();
-                if path.trim().is_empty() || !PathBuf::from(&path).exists() {
-                    return Err("合并视频缺失".to_string());
-                }
                 let part_count = resolve_merged_part_count(context, task_id, merged.id)?;
                 merge_inputs.push((merged.id, PathBuf::from(path), part_count));
             }
@@ -3317,9 +3454,13 @@ pub async fn resume_reprocess_after_baidu_restore(
     let (total, completed, failed) =
         load_remote_restore_stats(&context, &task_id).unwrap_or((0, 0, 0));
     if total == 0 {
-        return;
-    }
-    if failed > 0 || completed < total {
+        // 没有任何恢复任务时不能直接返回：可能是合并视频从未建过下载任务，
+        // 此时继续往下走，由具体流程检查文件是否齐全，缺什么补什么。
+        append_log(
+            app_log_path.as_ref(),
+            &format!("submission_baidu_restore_no_tasks task_id={}", task_id),
+        );
+    } else if failed > 0 || completed < total {
         let _ = update_submission_status(&context, &task_id, "PENDING");
         let _ = update_workflow_status(&context, &task_id, "VIDEO_DOWNLOADING", None, 0.0);
         let _ = update_remote_restore_status(&context, &task_id, "PENDING_DOWNLOAD");
