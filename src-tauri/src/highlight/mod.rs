@@ -227,8 +227,7 @@ async fn trigger_competitor_compare(ctx: &Arc<ClipContext>, task_id: i64) {
         return;
     }
 
-    let max_candidates = settings::load(&ctx.db).clip.max_candidates;
-    match crate::commands::competitor_run::run_compare(&ctx.db, &room_id, task_id, max_candidates)
+    match crate::commands::competitor_run::run_compare(&ctx.db, &room_id, task_id)
     {
         Ok(report) => append_log(
             &ctx.app_log_path,
@@ -431,6 +430,9 @@ async fn run_task(ctx: &Arc<ClipContext>, task_id: i64) -> Result<(usize, Vec<St
             topic_clips(ctx, task_id, &cfg, &mode, profile, &room_title, &streamer, &p, &events, has_danmaku, session_secs, &spans, &clips_dir, &ids_key, &mut warnings).await?
         }
         (_, p) => {
+            // 没走大模型：删掉上次留下的丢弃记录，免得竞品对比按旧记录归因
+            let ids_key = record_ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join("-");
+            let _ = std::fs::remove_file(drops_path(&clips_dir, &ids_key));
             set_stage(&db, task_id, "CANDIDATES", 60.0);
             let candidates = signals::pick_candidates(session_secs, &spans, &events, has_danmaku, p.as_ref(), profile, &cfg.clip);
             append_log(&ctx.app_log_path, &format!("auto_clip_candidates task_id={} count={} danmaku_events={} asr_segments={}", task_id, candidates.len(), events.len(), p.as_ref().map(|p| p.segments.len()).unwrap_or(0)));
@@ -478,8 +480,39 @@ const MIN_TOPIC_SECS: f64 = 15.0;
 /// 短于此时长的切片同档内排在后面（多是只回一两句的短回应）
 const SHORT_CLIP_SECS: f64 = 30.0;
 const REFINED_MIN_SECS: f64 = 8.0;
+
+/// 大模型流程里没出片的话题或转写段，供竞品对比归因漏切原因
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ClipDrop {
+    pub start: f64,
+    pub end: f64,
+    /// chunk_failed：该段转写切分失败；too_short：太短；low_streamer：主播占比不足；refine_drop：精修判不切
+    pub stage: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub reason: String,
+}
+
+fn drops_path(clips_dir: &Path, ids_key: &str) -> PathBuf {
+    clips_dir.join(".cache").join(format!("drops_{}.json", ids_key))
+}
+
+/// 读本场最近一次切片的丢弃记录；没有记录（旧版切片或没走大模型）返回 None
+pub fn load_drops(db: &Db, room_id: &str, record_ids: &[i64]) -> Option<Vec<ClipDrop>> {
+    let segs = normalize_segments_for_analysis(load_record_segments(db, room_id, record_ids).ok()?, None);
+    let dir = resolve_clips_dir(&segs.first()?.file_path).ok()?;
+    let ids_key = record_ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join("-");
+    std::fs::read(drops_path(&dir, &ids_key)).ok().and_then(|b| serde_json::from_slice(&b).ok())
+}
 /// 主播说话占比低于该值的话题不出片：切片以主播发言为主，主播几乎没说话的原片段落再精彩也不要
 const MIN_STREAMER_RATIO: f64 = 0.2;
+/// 单块输出被截断后最多续切几轮
+const MAX_CONTINUE_ROUNDS: usize = 2;
+/// 截断点离块尾不足该秒数就不续切（下一块的重叠部分会覆盖）
+const MIN_CONTINUE_SECS: f64 = 60.0;
+/// 补跑失败块时连续失败这么多次就停下
+const RERUN_STOP_STREAK: usize = 3;
 
 /// 整场转写分块交给大模型按话题切分，弹幕作为标注；起止只对齐到句子边界
 #[allow(clippy::too_many_arguments)]
@@ -501,17 +534,12 @@ async fn topic_clips(
     warnings: &mut Vec<String>,
 ) -> Result<Vec<Picked>, String> {
     let per_min = signals::users_per_minute(events, session_secs);
-    let mut jobs: Vec<(f64, String, String, String)> = Vec::new();
+    let mut jobs: Vec<(f64, f64)> = Vec::new();
     let mut a = 0.0;
     while a < session_secs {
         let b = (a + CHUNK_SECS).min(session_secs);
-        let (lines, plain) = {
-            let (ls, plain) = transcript_lines(&p.segments, a, b);
-            (render_transcript(&merge_paras(ls)), plain)
-        };
-        if !lines.is_empty() {
-            let dm = if has_danmaku { signals::danmaku_lines(events, &per_min, a, b) } else { "（无弹幕数据）".to_string() };
-            jobs.push((a, lines, plain, dm));
+        if !transcript_lines(&p.segments, a, b).0.is_empty() {
+            jobs.push((a, b));
         }
         if b >= session_secs {
             break;
@@ -523,55 +551,122 @@ async fn topic_clips(
     let (llm_cfg, shared_mode, shared_title, shared_streamer) = (Arc::new(cfg.llm.clone()), Arc::new(mode.to_string()), Arc::new(room_title.to_string()), Arc::new(streamer.to_string()));
     let (titles, max_secs, total) = (cfg.clip.title_candidates, cfg.clip.max_duration_secs, jobs.len());
     let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let results: Vec<(f64, String, Result<Vec<TopicClip>, String>)> = stream::iter(jobs)
-        .map(|(a, lines, plain, dm)| {
-            let (llm_cfg, mode, title, streamer, db, done, log) =
-                (Arc::clone(&llm_cfg), Arc::clone(&shared_mode), Arc::clone(&shared_title), Arc::clone(&shared_streamer), Arc::clone(&ctx.db), Arc::clone(&done), Arc::clone(&ctx.app_log_path));
-            async move {
+    let per_min_ref = &per_min;
+    let run_chunk = |a: f64, b: f64| {
+        let (llm_cfg, mode, title, streamer, db, done, log) =
+            (Arc::clone(&llm_cfg), Arc::clone(&shared_mode), Arc::clone(&shared_title), Arc::clone(&shared_streamer), Arc::clone(&ctx.db), Arc::clone(&done), Arc::clone(&ctx.app_log_path));
+        async move {
+            let mut clips: Vec<TopicClip> = Vec::new();
+            let mut from = a;
+            let mut result = Ok(());
+            // 续切失败时丢掉的剩余部分，记进丢弃记录
+            let mut lost: Option<(f64, String)> = None;
+            // 输出被截断时，从救回的最后一条结尾接着切本块剩下的部分
+            for round in 0..=MAX_CONTINUE_ROUNDS {
+                let lines = render_transcript(&merge_paras(transcript_lines(&p.segments, from, b).0));
+                if lines.is_empty() {
+                    break;
+                }
+                let dm = if has_danmaku { signals::danmaku_lines(events, per_min_ref, from, b) } else { "（无弹幕数据）".to_string() };
                 let input = ChunkInput { room_title: &title, streamer: &streamer, transcript: &lines, danmaku: &dm, max_secs };
                 let mut r = llm::segment_topics(&llm_cfg, &mode, profile, titles, &input).await;
-                // 偶发的鉴权失败、输出截断不是 JSON，重试一次
+                // 偶发的鉴权失败、输出不是 JSON，重试一次
                 if let Err(e) = &r {
-                    append_log(&log, &format!("auto_clip_llm_retry task_id={} chunk_start={:.0} err={}", task_id, a, e));
+                    append_log(&log, &format!("auto_clip_llm_retry task_id={} chunk_start={:.0} err={}", task_id, from, e));
                     r = llm::segment_topics(&llm_cfg, &mode, profile, titles, &input).await;
                 }
-                let n = done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                set_stage(&db, task_id, "AI", 70.0 + 8.0 * n as f64 / total.max(1) as f64);
-                (a, plain, r)
+                match r {
+                    Ok((got, truncated)) => {
+                        let last_end = got.iter().map(|c| c.end).fold(from, f64::max);
+                        clips.extend(got);
+                        if !truncated || round == MAX_CONTINUE_ROUNDS || b - last_end < MIN_CONTINUE_SECS {
+                            break;
+                        }
+                        append_log(&log, &format!("auto_clip_llm_continue task_id={} chunk_start={:.0} from={:.0}", task_id, a, last_end));
+                        from = last_end;
+                    }
+                    // 续切失败只丢剩下的部分，前面救回的照常用
+                    Err(e) if !clips.is_empty() => {
+                        append_log(&log, &format!("auto_clip_llm_continue_error task_id={} chunk_start={:.0} from={:.0} err={}", task_id, a, from, e));
+                        lost = Some((from, e));
+                        break;
+                    }
+                    Err(e) => {
+                        result = Err(e);
+                        break;
+                    }
+                }
             }
-        })
-        .buffer_unordered(cfg.llm.max_concurrency)
-        .collect()
-        .await;
+            let n = (done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1).min(total);
+            set_stage(&db, task_id, "AI", 70.0 + 8.0 * n as f64 / total.max(1) as f64);
+            (a, b, result.map(|_| (clips, lost)))
+        }
+    };
+    let mut results: Vec<(f64, f64, Result<(Vec<TopicClip>, Option<(f64, String)>), String>)> =
+        stream::iter(jobs).map(|(a, b)| run_chunk(a, b)).buffer_unordered(cfg.llm.max_concurrency).collect().await;
+
+    // 失败的块（多为并发触发限流）放到最后逐块补跑一次；全部失败多半是配置问题，不补跑。
+    // 连续失败多次说明网关仍不可用，提前停下，避免长时间空等
+    let failed_idx: Vec<usize> = (0..results.len()).filter(|&i| results[i].2.is_err()).collect();
+    if !failed_idx.is_empty() && failed_idx.len() < results.len() {
+        let mut streak = 0;
+        for i in failed_idx {
+            if streak >= RERUN_STOP_STREAK {
+                break;
+            }
+            let (a, b) = (results[i].0, results[i].1);
+            let r = run_chunk(a, b).await;
+            append_log(&ctx.app_log_path, &format!("auto_clip_llm_rerun task_id={} chunk_start={:.0} ok={}", task_id, a, r.2.is_ok()));
+            streak = if r.2.is_ok() { 0 } else { streak + 1 };
+            results[i] = r;
+        }
+    }
 
     let chunk_count = results.len();
     let mut failed = 0;
     let mut low_streamer = 0;
+    let mut drops: Vec<ClipDrop> = Vec::new();
+    let drop = |start: f64, end: f64, stage: &str, title: Option<&String>, reason: &str| ClipDrop {
+        start, end, stage: stage.into(), title: title.cloned().unwrap_or_default(), reason: reason.into(),
+    };
     let mut cands = Vec::new();
-    for (a, plain, r) in results {
+    for (a, b, r) in results {
         let clips = match r {
-            Ok(c) => c,
+            Ok((c, lost)) => {
+                if let Some((from, e)) = lost {
+                    drops.push(drop(from, b, "chunk_failed", None, &e));
+                }
+                c
+            }
             Err(e) => {
                 failed += 1;
+                drops.push(drop(a, b, "chunk_failed", None, &e));
                 append_log(&ctx.app_log_path, &format!("auto_clip_llm_error task_id={} chunk_start={:.0} err={}", task_id, a, e));
                 continue;
             }
         };
+        let plain = transcript_lines(&p.segments, a, b).1;
         for clip in clips {
-            let Some(span) = spans.iter().copied().find(|s| clip.start >= s.start && clip.start < s.end) else { continue };
+            let Some(span) = spans.iter().copied().find(|s| clip.start >= s.start && clip.start < s.end) else {
+                drops.push(drop(clip.start, clip.end.max(clip.start), "too_short", clip.titles.first(), "起点不在有效录播范围内"));
+                continue;
+            };
             if clip.end <= clip.start {
+                drops.push(drop(clip.start, clip.start, "too_short", clip.titles.first(), "起止无效"));
                 continue;
             }
             let range = boundary::snap(Range { start: clip.start, end: clip.end }, span, &p.segments);
             let range = boundary::fit_sc(range, &p.segments);
             let range = Range { start: range.start.max(span.start), end: range.end };
             if range.len() < MIN_TOPIC_SECS {
+                drops.push(drop(range.start, range.end, "too_short", clip.titles.first(), ""));
                 continue;
             }
             // 主播占比按秒计算，夹在原片里的主播插话也计入；大模型常忽略「原片」标注，这里用数据兜底
             let ratio = boundary::streamer_ratio(range, &p.segments);
             if ratio < MIN_STREAMER_RATIO {
                 low_streamer += 1;
+                drops.push(drop(range.start, range.end, "low_streamer", clip.titles.first(), &format!("主播说话占比 {:.0}%", ratio * 100.0)));
                 append_log(&ctx.app_log_path, &format!("auto_clip_low_streamer task_id={} start={:.0} ratio={:.2} title={:?}", task_id, range.start, ratio, clip.titles.first()));
                 continue;
             }
@@ -642,24 +737,30 @@ async fn topic_clips(
         let grade = r.as_ref().map(|x| x.grade.clone()).unwrap_or_else(|| "B".into());
         if r.as_ref().is_some_and(|x| !x.keep) {
             dropped += 1;
+            drops.push(drop(range.start, range.end, "refine_drop", clip.titles.first(), r.as_ref().map(|x| x.reason.as_str()).unwrap_or("")));
             append_log(&ctx.app_log_path, &format!("auto_clip_refine_drop task_id={} start={:.0} title={:?} reason={:?}", task_id, range.start, clip.titles.first(), r.as_ref().map(|x| &x.reason)));
             continue;
         }
+        // 精修可能沿话题往后延很多，按设置的最长时长截断
+        let max_len = cfg.clip.max_duration_secs as f64;
+        let range = if range.len() > max_len { Range { start: range.start, end: range.start + max_len } } else { range };
         let ratio = boundary::streamer_ratio(range, &p.segments);
         if range.len() < REFINED_MIN_SECS {
+            drops.push(drop(range.start, range.end, "too_short", clip.titles.first(), ""));
             continue;
         }
         if ratio < MIN_STREAMER_RATIO {
             low_streamer += 1;
+            drops.push(drop(range.start, range.end, "low_streamer", clip.titles.first(), &format!("主播说话占比 {:.0}%", ratio * 100.0)));
             continue;
         }
         // 先按档位排序，同档内按弹幕热度
         let rank = match grade.as_str() { "A" => 2.0, "B" => 1.0, _ => 0.0 };
         let dm = has_danmaku.then(|| signals::danmaku_score(&per_min, range.start, range.end));
-        // 同档同热度时（无弹幕时热度都按 5 算）用独立可看、主播占比、时长区分，权重小到不会越过档位：
-        // 热度项最大差 0.225，此项在 -0.01～0.05 之间，合计小于档位间隔 0.3
-        let tie = 0.004 * clip.scores.standalone + 0.01 * ratio - if range.len() < SHORT_CLIP_SECS { 0.01 } else { 0.0 };
-        let total = (0.1 + 0.3 * rank) + 0.025 * dm.unwrap_or(5.0) + tie;
+        // 同档内按弹幕热度和有趣分排（竞品也切了的片段这两项明显高于平均），再用主播占比、时长微调。
+        // 热度项 0~0.2、有趣项 0.008~0.08、微调 -0.01~0.01，合计差不超过 0.29，不会越过档位间隔 0.3
+        let tie = 0.01 * ratio - if range.len() < SHORT_CLIP_SECS { 0.01 } else { 0.0 };
+        let total = (0.1 + 0.3 * rank) + 0.02 * dm.unwrap_or(5.0) + 0.008 * clip.scores.funny.clamp(1.0, 10.0) + tie;
         let s = &clip.scores;
         let signals = json!({
             "grade": grade,
@@ -695,6 +796,7 @@ async fn topic_clips(
         warnings.push(format!("{} 个话题主播说话占比不足 {:.0}%，未出片", low_streamer, MIN_STREAMER_RATIO * 100.0));
     }
     append_log(&ctx.app_log_path, &format!("auto_clip_topics task_id={} topics={}", task_id, out.len()));
+    let _ = std::fs::write(drops_path(clips_dir, ids_key), serde_json::to_vec(&drops).unwrap_or_default());
     Ok(out)
 }
 
@@ -751,7 +853,9 @@ fn window_transcript(segments: &[asr::AsrSegment], start: f64, end: f64) -> (Str
 
 fn transcript_lines(segments: &[asr::AsrSegment], start: f64, end: f64) -> (Vec<TranscriptLine>, String) {
     let mut lines = Vec::new();
-    let mut plain = String::new();
+    // 证据校验用三份连续文本：纯转写、提示词原样（句后跟 SC/弹幕原文）、原始识别文本。
+    // 模型可能跨句引用纯转写，也可能连同原文整行照抄；任何一份里夹进别的内容都会把引用隔开
+    let (mut plain, mut prompt, mut raw) = (String::new(), String::new(), String::new());
     let mut prev_sc: Option<usize> = None;
     for s in segments.iter().filter(|s| s.end > start && s.start < end) {
         // 原片句子里主播插了话（不到一半）时单独标出，免得大模型把主播的吐槽当成原片
@@ -790,10 +894,16 @@ fn transcript_lines(segments: &[asr::AsrSegment], start: f64, end: f64) -> (Vec<
                 s.dm.as_ref().map(|dm| format!("（弹幕原文：{}）", dm.text)).unwrap_or_default()
             });
         prev_sc = s.sc.as_ref().map(|sc| sc.id);
-        lines.push(TranscriptLine { start: s.start, end: s.end, tag, text: shown, sc_text, sc_id: s.sc.as_ref().map(|sc| sc.id) });
         plain.push_str(text);
-        plain.push_str(&s.text);
+        prompt.push_str(text);
+        prompt.push_str(&sc_text);
+        raw.push_str(&s.text);
+        lines.push(TranscriptLine { start: s.start, end: s.end, tag, text: shown, sc_text, sc_id: s.sc.as_ref().map(|sc| sc.id) });
     }
+    plain.push('\n');
+    plain.push_str(&prompt);
+    plain.push('\n');
+    plain.push_str(&raw);
     (lines, plain)
 }
 
@@ -829,8 +939,9 @@ fn render_transcript(lines: &[TranscriptLine]) -> String {
         .join("\n")
 }
 
-/// 精修时给大模型看的候选前后转写长度
-const REFINE_PAD_SECS: f64 = 90.0;
+/// 精修时给大模型看的候选前后转写长度：要能看到插话之后主播又回到原话题、
+/// 点歌播完后的评价，竞品切片常比初选范围往后多 2~3 分钟
+const REFINE_PAD_SECS: f64 = 150.0;
 /// 观众对一句话的弹幕反应滞后，统计这句话结束后这么多秒内的弹幕
 const DANMAKU_REACT_SECS: f64 = 6.0;
 
@@ -1083,7 +1194,7 @@ pub fn load_cached_pass(db: &Db, room_id: &str, record_ids: &[i64]) -> Option<Fu
 }
 
 /// 单条切片重提：用户对某条切片不满意时，只对这一条重新精修（起止/去留），不动其他切片。
-/// 输入 = 切片 ±90 秒的逐句转写 + 原话题/理由作为 hint；输出写回该切片的起止。
+/// 输入 = 切片前后 REFINE_PAD_SECS 秒的逐句转写 + 原话题/理由作为 hint；输出写回该切片的起止。
 /// keep=false 时只返回说明不改记录，去留由用户在评阅页决定。
 pub async fn refine_clip_once(
     db: Arc<Db>,
@@ -1702,5 +1813,37 @@ mod tests {
         apply_subtitle_edits(&mut segments, &edits);
         let (lines, _) = window_transcript(&segments, 3190.0, 3200.0);
         assert!(lines.contains("] 爆了") && lines.contains("] 谢谢"), "{lines}");
+    }
+
+    #[test]
+    fn evidence_across_lines_and_sc_text_is_verified() {
+        let seg = |start: f64, text: &str, zh: &str| asr::AsrSegment {
+            start,
+            end: start + 3.0,
+            file_idx: 0,
+            file_start: start,
+            lang: "zh".into(),
+            emotion: String::new(),
+            event: String::new(),
+            text: text.into(),
+            zh_text: Some(zh.into()),
+            streamer_secs: None,
+            sc: None,
+            dm: None,
+        };
+        let mut segments = vec![
+            seg(0.0, "一定要好起来好吗", "我去一定要一定要好起来，好吗？"),
+            seg(3.0, "恭喜恭喜", "一定要好起来嘛。恭喜啊，恭喜啊，恭喜啊。"),
+            seg(6.0, "能活半年真好", "能活半年真是太好了，大家都要健康。"),
+        ];
+        segments[1].sc = Some(asr::ScRead { id: 1, pure: true, text: "病情好了一点估计能活半年".into() });
+        let plain = transcript_lines(&segments, 0.0, 10.0).1;
+        // 跨句引用，中间那句后面附了 SC 原文也不影响
+        assert!(llm::evidence_valid(&["我去一定要一定要好起来，好吗？ 一定要好起来嘛。 恭喜啊，恭喜啊，恭喜啊。".into()], &plain));
+        assert!(llm::evidence_valid(&["恭喜啊，恭喜啊，恭喜啊。 能活半年真是太好了，大家都要健康。".into()], &plain));
+        // 引用提示词里给出的 SC 原文，或连同原文整行照抄
+        assert!(llm::evidence_valid(&["病情好了一点，估计能活半年".into()], &plain));
+        assert!(llm::evidence_valid(&["一定要好起来嘛。恭喜啊，恭喜啊，恭喜啊。（SC原文：病情好了一点估计能活半年）".into()], &plain));
+        assert!(!llm::evidence_valid(&["主播当场哭了出来说谢谢大家".into()], &plain));
     }
 }

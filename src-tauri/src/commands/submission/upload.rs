@@ -1348,18 +1348,25 @@ pub(super) async fn verify_remote_part_cids(
     expected_cids_sorted.sort_unstable();
     let mut last_error: Option<String> = None;
     for attempt in 1..=REMOTE_PART_VERIFY_RETRY_LIMIT {
-        // 先看B站稿件状态：转码失败等负状态必须立刻判失败，
+        // 先看B站稿件状态：转码失败等负状态必须判失败，
         // 否则分P齐全但媒体损坏的稿件会被误记为投稿成功。
+        // 但刚提交后稿件可能仍停留在上一次的失败态，需要给 B 站时间切换，
+        // 所以先重试等待，最后一轮才判死。
         match fetch_remote_archive_state(context, auth, bvid).await {
             Ok(Some((state, state_desc))) if is_remote_archive_state_failed(state) => {
                 let desc = remote_archive_state_label(state, &state_desc);
+                let last_attempt = attempt >= REMOTE_PART_VERIFY_RETRY_LIMIT;
                 append_log(
                     &context.app_log_path,
                     &format!(
-                        "submission_remote_archive_rejected task_id={} bvid={} state={} desc={}",
-                        task_id, bvid, state, desc
+                        "submission_remote_archive_rejected task_id={} bvid={} state={} desc={} attempt={} retrying={}",
+                        task_id, bvid, state, desc, attempt, !last_attempt
                     ),
                 );
+                if !last_attempt {
+                    sleep(Duration::from_secs(REMOTE_PART_VERIFY_RETRY_WAIT_SECS)).await;
+                    continue;
+                }
                 return Err(build_archive_failed_error(state, &desc));
             }
             Ok(Some((state, state_desc))) => {
@@ -2235,24 +2242,50 @@ pub(super) async fn run_submission_upload(context: UploadContext, task_id: Strin
             return Err("分P与上传结果数量不一致，请重新上传".to_string());
         }
         let bvid = detail.task.bvid.clone().unwrap_or_default();
-        let remote_parts = fetch_remote_archive_parts(&context, &auth, &bvid).await?;
-        let local_parts: Vec<(String, bool, UploadedVideoPart)> = fresh_detail
-            .output_segments
-            .iter()
-            .zip(parts.iter())
-            .map(|(segment, part)| {
-                let is_new = !previously_submitted_segment_ids.contains(&segment.segment_id);
-                (segment.segment_id.clone(), is_new, part.clone())
-            })
-            .collect();
-        let reconciled = reconcile_update_parts_with_remote(&remote_parts, &local_parts)?;
+        // 稿件处于失败态时，远端分P列表是坏的（例如超时长导致转码失败）。
+        // 此时必须以本地为准覆盖，不能保留远端旧值，否则永远修不好。
+        let remote_archive_failed = match fetch_remote_archive_state(&context, &auth, &bvid).await {
+            Ok(Some((state, state_desc))) if is_remote_archive_state_failed(state) => {
+                append_log(
+                    &context.app_log_path,
+                    &format!(
+                        "submission_update_archive_failed_override task_id={} bvid={} state={} desc={}",
+                        task_id,
+                        bvid,
+                        state,
+                        remote_archive_state_label(state, &state_desc)
+                    ),
+                );
+                true
+            }
+            _ => false,
+        };
+        let reconciled = if remote_archive_failed {
+            // 直接采用本地顺序与 cid，替换掉远端损坏的分P。
+            ReconcileUpdatePartsOutcome {
+                parts: parts.clone(),
+                identity_updates: Vec::new(),
+                appended_local_titles: Vec::new(),
+            }
+        } else {
+            let remote_parts = fetch_remote_archive_parts(&context, &auth, &bvid).await?;
+            let local_parts: Vec<(String, bool, UploadedVideoPart)> = fresh_detail
+                .output_segments
+                .iter()
+                .zip(parts.iter())
+                .map(|(segment, part)| {
+                    let is_new = !previously_submitted_segment_ids.contains(&segment.segment_id);
+                    (segment.segment_id.clone(), is_new, part.clone())
+                })
+                .collect();
+            reconcile_update_parts_with_remote(&remote_parts, &local_parts)?
+        };
         append_log(
             &context.app_log_path,
             &format!(
-                "submission_update_reconcile task_id={} remote_parts={} local_parts={} final_parts={} identity_updates={} appended_local={}",
+                "submission_update_reconcile task_id={} remote_override={} final_parts={} identity_updates={} appended_local={}",
                 task_id,
-                remote_parts.len(),
-                local_parts.len(),
+                remote_archive_failed,
                 reconciled.parts.len(),
                 reconciled.identity_updates.len(),
                 reconciled.appended_local_titles.len()

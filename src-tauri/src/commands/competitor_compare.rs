@@ -38,13 +38,13 @@ pub enum Coverage {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ReasonLayer {
-    /// 第 1 层：候选阶段就没进前 N 名
+    /// 第 1 层：大模型切话题时没列出，或该段切分失败
     Candidate,
-    /// 第 2 层：进了候选但大模型判 keep=false
+    /// 第 2 层：列成了话题但精修判不切或太短
     Rule,
     /// 第 3 层：该时段没有 ASR 文本
     AsrMissing,
-    /// 第 4 层：有文本但被判成原片
+    /// 第 4 层：主播说话占比不足（多为声纹判成原片或观众内容）
     Speaker,
 }
 
@@ -156,6 +156,14 @@ const ANCHOR_LEN: usize = 25;
 const ANCHOR_STRIDE: usize = 8;
 /// 滑动窗口最多覆盖的秒数
 const WIN_SECS: f64 = 120.0;
+/// 粗定位保留的候选位置数。同一话题一场会提好几次，得分最高的锚点
+/// 可能落在复述处（实测竞品真实位置在 23:51，最高锚点在 27:25），
+/// 所以取前几个互不重叠的位置分别展开，按整段相似度选。
+const TOP_HITS: usize = 3;
+/// 整段相似度（LCS Dice）下限。锚点只有 25 个字，偶尔会在别的场次里
+/// 碰巧过线；整段比对能拦下这类误定位。实测正确定位 0.35~0.95，
+/// 误定位 0.14~0.24。
+pub const SPAN_THRESHOLD: f64 = 0.30;
 /// 判定「完全覆盖」的交并比阈值
 pub const FULL_IOU: f64 = 0.5;
 
@@ -179,6 +187,16 @@ pub fn locate_in_session(
     segments: &[(f64, f64, String)],
     duration_secs: f64,
 ) -> Option<LocatedRange> {
+    locate_scored(competitor_text, segments, duration_secs).map(|(range, _, _)| range)
+}
+
+/// 同 `locate_in_session`，额外返回 (粗定位锚点得分, 整段相似度)。
+/// 在多个场次之间比较哪一场更像时用整段相似度：锚点在复述的常用句上常常满分，区分不了
+pub fn locate_scored(
+    competitor_text: &str,
+    segments: &[(f64, f64, String)],
+    duration_secs: f64,
+) -> Option<(LocatedRange, f64, f64)> {
     let needle = normalize_for_match(competitor_text);
     if needle.len() < 8 || segments.is_empty() {
         return None;
@@ -191,7 +209,8 @@ pub fn locate_in_session(
 
     // 第 1 步：短锚点粗定位。锚点短，对识别噪声和重复词不敏感，
     // 用来回答「是不是本场的内容、大概在哪」。
-    let mut best: Option<(f64, usize, usize)> = None;
+    // 每个起点段的最高锚点分
+    let mut by_start: Vec<f64> = vec![0.0; segments.len()];
     for anchor in split_anchors(&needle) {
         if anchor.len() < 12 {
             continue;
@@ -211,23 +230,39 @@ pub fn locate_in_session(
                     break;
                 }
                 let score = dice(ordered_hits(&anchor, &joined), anchor.len() + joined.len());
-                if best.map(|(s, _, _)| score > s).unwrap_or(true) {
-                    best = Some((score, start_idx, end_idx));
+                if score > by_start[start_idx] {
+                    by_start[start_idx] = score;
                 }
             }
         }
     }
 
-    let (score, hit_idx, _) = best?;
-    if score < LOCATE_THRESHOLD {
+    // 过线的位置按锚点分从高到低，取前 TOP_HITS 个相隔超过竞品时长的
+    let gap = if duration_secs > 0.0 { duration_secs.max(WIN_SECS) } else { WIN_SECS };
+    let mut order: Vec<usize> = (0..segments.len()).filter(|&i| by_start[i] >= LOCATE_THRESHOLD).collect();
+    order.sort_by(|&a, &b| by_start[b].partial_cmp(&by_start[a]).unwrap_or(std::cmp::Ordering::Equal));
+    let mut hits: Vec<usize> = Vec::new();
+    for i in order {
+        if hits.iter().all(|&h| (segments[h].0 - segments[i].0).abs() > gap) {
+            hits.push(i);
+            if hits.len() == TOP_HITS {
+                break;
+            }
+        }
+    }
+    hits.first()?;
+
+    // 第 2 步：以各命中点为起点，按竞品视频时长定窗口，取整段相似度最高的。
+    // 竞品切的是连续一段，时长就是被切内容的准确长度，比按字数估算可靠。
+    let (score, (lo, hi, span)) = hits
+        .iter()
+        .map(|&h| (by_start[h], expand_to_span(&needle, &normalized, segments, h, duration_secs, gap)))
+        .max_by(|a, b| a.1 .2.partial_cmp(&b.1 .2).unwrap_or(std::cmp::Ordering::Equal))?;
+    if span < SPAN_THRESHOLD {
         return None;
     }
 
-    // 第 2 步：以命中点为起点，按竞品视频时长定窗口。
-    // 竞品切的是连续一段，时长就是被切内容的准确长度，比按字数估算可靠。
-    let (lo, hi) = expand_to_span(&needle, &normalized, segments, hit_idx, duration_secs);
-
-    Some(LocatedRange {
+    Some((LocatedRange {
         start: segments[lo].0,
         end: segments[hi].1,
         text: segments[lo..=hi]
@@ -235,7 +270,7 @@ pub fn locate_in_session(
             .map(|(_, _, t)| t.as_str())
             .collect::<Vec<_>>()
             .join(" "),
-    })
+    }, score, span))
 }
 
 /// 从命中点附近找出「时长最接近竞品、内容顺序也对得上」的区间。
@@ -254,7 +289,8 @@ fn expand_to_span(
     segments: &[(f64, f64, String)],
     hit_idx: usize,
     duration_secs: f64,
-) -> (usize, usize) {
+    forward_secs: f64,
+) -> (usize, usize, f64) {
     // 窗口时长：有竞品视频时长就用它，否则按字数估算（约 5 字/秒）。
     // 上限 1800s：候选数随时长线性增长、每候选的 bag 又随窗口线性增长，
     // 整体接近平方。实测 3 小时的竞品单条要 200 秒以上，远超合理范围。
@@ -269,10 +305,16 @@ fn expand_to_span(
     let min_secs = target_secs * 0.75;
     let max_secs = target_secs * 1.25;
 
-    // 起点向前回溯：回溯超过窗口上限就停，不预设段数
+    // 起点向前回溯：回溯超过窗口上限就停，不预设段数；
+    // 也向后看到与其他命中点的间隔（forward_secs）：锚点可能命中竞品开头之前的同句复述，
+    // 而这段距离内的其他命中点已被去重，只能靠这里覆盖
     let mut lo_bound = hit_idx;
     while lo_bound > 0 && segments[hit_idx].0 - segments[lo_bound - 1].0 <= max_secs {
         lo_bound -= 1;
+    }
+    let mut hi_start = hit_idx;
+    while hi_start + 1 < segments.len() && segments[hi_start + 1].0 - segments[hit_idx].0 <= forward_secs {
+        hi_start += 1;
     }
 
     // 候选生成：对命中点附近所有满足时长约束的区间，先算代价低的
@@ -285,7 +327,7 @@ fn expand_to_span(
     let mut cands: Vec<Cand> = Vec::new();
     // 字符池复用：逐候选分配 128KB 会让预筛本身成为瓶颈
     let mut pool = vec![0u16; 0x10000];
-    for start in lo_bound..=hit_idx {
+    for start in lo_bound..=hi_start {
         // 增量拼接：joined 在 end 循环外声明，每轮只追加一段
         let mut joined: Vec<char> = Vec::new();
         for end in start..segments.len() {
@@ -339,7 +381,13 @@ fn expand_to_span(
     }
 
     // 极端情况下（时长约束下没有任何候选）退化为单段
-    best.map(|(_, s, e)| (s, e)).unwrap_or((hit_idx, hit_idx))
+    match best {
+        Some((score, s, e)) => (s, e, score),
+        None => {
+            let hits = lcs_len(needle, &normalized[hit_idx], &mut lcs_prev, &mut lcs_cur);
+            (hit_idx, hit_idx, dice(hits, needle.len() + normalized[hit_idx].len()))
+        }
+    }
 }
 
 /// 最长公共子序列长度（滚动数组，O(len_a × len_b) 时间、O(len_b) 空间）。
@@ -487,16 +535,14 @@ pub fn coverage_of(iou_value: f64) -> Coverage {
 
 /// 分层归因：判断未覆盖时问题出在哪一层。
 ///
-/// 顺序很重要——先看有没有进候选，再看规则，再看 ASR，最后看声纹，
-/// 因为前一层不满足时后一层的判断没有意义。
+/// `drops` 是本场切片时记下的「没出片」记录（见 highlight::ClipDrop），
+/// 旧版切片没有这份记录时为 None。先看有没有转写，再看切分失败，
+/// 再看被哪一步丢掉，都没有就是大模型切话题时没列出这段。
 pub fn attribute_missing(
     range: (f64, f64),
     session_segments: &[(f64, f64, String)],
-    candidate_ranges: &[(f64, f64)],
-    llm_rejected_ranges: &[(f64, f64)],
-    max_candidates: usize,
+    drops: Option<&[crate::highlight::ClipDrop]>,
 ) -> (ReasonLayer, String) {
-    // 第 3 层优先：该时段根本没有文本，后面都无从谈起
     let has_text = session_segments
         .iter()
         .any(|(s, e, t)| *e > range.0 && *s < range.1 && !t.trim().is_empty());
@@ -506,36 +552,45 @@ pub fn attribute_missing(
             "该时段转写为空（可能被背景音盖过人声），没有文本可送大模型，提示词无法解决".into(),
         );
     }
-
-    // 第 1 层：候选阶段是否有覆盖该时段的候选
-    let in_candidate = candidate_ranges
-        .iter()
-        .any(|(s, e)| *e > range.0 && *s < range.1);
-    if !in_candidate {
+    let Some(drops) = drops else {
         return (
             ReasonLayer::Candidate,
-            format!(
-                "该时段未进入候选前 {} 名，大模型根本没看到这段内容。可调整 max_candidates 或 signals 打分权重",
-                max_candidates
-            ),
+            "本场切片没有为这段出片（没有丢弃记录：旧版切片或没走大模型，用大模型重跑切片后可细分原因）".into(),
         );
-    }
-
-    // 第 2 层：进了候选但大模型判不切
-    let rejected = llm_rejected_ranges
-        .iter()
-        .any(|(s, e)| *e > range.0 && *s < range.1);
-    if rejected {
-        return (
+    };
+    // 与竞品区间重叠最多的那条记录；整块切分失败的记录覆盖 15 分钟，
+    // 相邻块重叠处另一块给出的具体记录更说明问题，优先用具体记录
+    let overlap = |d: &&crate::highlight::ClipDrop| (d.end.min(range.1) - d.start.max(range.0)).max(0.0);
+    let best_of = |failed: bool| {
+        drops
+            .iter()
+            .filter(|d| (d.stage == "chunk_failed") == failed && overlap(d) > 0.0)
+            .max_by(|a, b| overlap(a).partial_cmp(&overlap(b)).unwrap_or(std::cmp::Ordering::Equal))
+    };
+    let hit = best_of(false).or_else(|| best_of(true));
+    let title = |d: &crate::highlight::ClipDrop| if d.title.is_empty() { String::new() } else { format!("「{}」", d.title) };
+    match hit {
+        Some(d) if d.stage == "chunk_failed" => (
+            ReasonLayer::Candidate,
+            format!("这段转写当时大模型切分失败（{}），没有切片；属于网关或限流问题，不是提示词问题，重跑切片即可", d.reason),
+        ),
+        Some(d) if d.stage == "refine_drop" => (
             ReasonLayer::Rule,
-            "该时段进了候选，但大模型判定不值得切，说明提示词规则与竞品判断不一致".into(),
-        );
+            format!("大模型列成了话题{}，但精修判定不值得切：{}", title(d), d.reason),
+        ),
+        Some(d) if d.stage == "low_streamer" => (
+            ReasonLayer::Speaker,
+            format!("大模型列成了话题{}，但{}，低于出片下限", title(d), d.reason),
+        ),
+        Some(d) => (
+            ReasonLayer::Rule,
+            format!("大模型列成了话题{}，但时长太短被丢弃", title(d)),
+        ),
+        None => (
+            ReasonLayer::Candidate,
+            "大模型切话题时没有把这段列出来，说明话题切分规则与竞品判断不一致".into(),
+        ),
     }
-
-    (
-        ReasonLayer::Speaker,
-        "该时段有文本也在候选内，但可能被声纹判成原片音轨，导致主播的话没有参与评分".into(),
-    )
 }
 
 /// 按归因层级生成优化建议。第 3 层无提示词可改，返回空。
@@ -546,8 +601,7 @@ pub fn suggestions_for(
 ) -> Vec<String> {
     match layer {
         ReasonLayer::Candidate => vec![
-            "把 max_candidates 从当前值适当提高，让靠后的候选也能进大模型".into(),
-            "或加大 signals 打分里「弹幕突增」「笑声」的权重，提高这类段落的评分".into(),
+            "对照 BASE_RULES，找出把这类内容判为不值得切的条目（如短回应、原片为主、平淡闲聊）；原因是切分失败的重跑切片即可，不用改提示词".into(),
         ],
         ReasonLayer::Rule => vec![
             "对照 BASE_RULES / REFINE_RULES，找出与竞品判断冲突的条目".into(),
@@ -555,7 +609,7 @@ pub fn suggestions_for(
         ],
         ReasonLayer::AsrMissing => Vec::new(),
         ReasonLayer::Speaker => vec![
-            "检查声纹阈值是否过严，主播本人声音被判成原片会导致该段不参与评分".into(),
+            "检查声纹阈值是否过严，或这类看番、听歌反应是否该放宽主播占比下限".into(),
         ],
     }
     .into_iter()
@@ -732,25 +786,37 @@ mod tests {
     #[test]
     fn attribution_prefers_asr_missing_first() {
         let segments = vec![(100.0, 110.0, "".to_string())];
-        let (layer, msg) = attribute_missing((100.0, 110.0), &segments, &[], &[], 30);
+        let (layer, msg) = attribute_missing((100.0, 110.0), &segments, Some(&[]));
         assert_eq!(layer, ReasonLayer::AsrMissing);
         assert!(msg.contains("转写为空"));
     }
 
-    #[test]
-    fn attribution_detects_candidate_miss() {
-        let segments = vec![(100.0, 110.0, "有文本".to_string())];
-        let (layer, msg) = attribute_missing((100.0, 110.0), &segments, &[], &[], 30);
-        assert_eq!(layer, ReasonLayer::Candidate);
-        assert!(msg.contains("30"));
+    fn drop_rec(start: f64, end: f64, stage: &str) -> crate::highlight::ClipDrop {
+        crate::highlight::ClipDrop { start, end, stage: stage.into(), title: "话题".into(), reason: "原因".into() }
     }
 
     #[test]
-    fn attribution_detects_rule_rejection() {
+    fn attribution_without_drop_record_is_topic_miss() {
         let segments = vec![(100.0, 110.0, "有文本".to_string())];
-        let candidates = vec![(95.0, 115.0)];
-        let rejected = vec![(95.0, 115.0)];
-        let (layer, _) = attribute_missing((100.0, 110.0), &segments, &candidates, &rejected, 30);
+        let (layer, msg) = attribute_missing((100.0, 110.0), &segments, Some(&[drop_rec(300.0, 320.0, "refine_drop")]));
+        assert_eq!(layer, ReasonLayer::Candidate);
+        assert!(msg.contains("没有把这段列出来"));
+        let (_, msg) = attribute_missing((100.0, 110.0), &segments, None);
+        assert!(msg.contains("没有丢弃记录"));
+    }
+
+    #[test]
+    fn attribution_picks_most_overlapping_drop() {
+        let segments = vec![(100.0, 160.0, "有文本".to_string())];
+        let drops = [drop_rec(90.0, 105.0, "low_streamer"), drop_rec(110.0, 170.0, "refine_drop")];
+        let (layer, msg) = attribute_missing((100.0, 160.0), &segments, Some(&drops));
+        assert_eq!(layer, ReasonLayer::Rule);
+        assert!(msg.contains("精修判定不值得切"));
+        let (layer, _) = attribute_missing((100.0, 160.0), &segments, Some(&[drop_rec(0.0, 900.0, "chunk_failed")]));
+        assert_eq!(layer, ReasonLayer::Candidate);
+        // 相邻块重叠处：整块失败的记录覆盖更多，但另一块给出的具体记录优先
+        let mixed = [drop_rec(0.0, 900.0, "chunk_failed"), drop_rec(130.0, 150.0, "refine_drop")];
+        let (layer, _) = attribute_missing((100.0, 160.0), &segments, Some(&mixed));
         assert_eq!(layer, ReasonLayer::Rule);
     }
 

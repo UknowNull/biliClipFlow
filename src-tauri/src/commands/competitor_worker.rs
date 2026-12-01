@@ -407,8 +407,7 @@ fn trigger_compare_if_session_done(db: &Arc<Db>, task_id: i64, log_path: &Path) 
     if room_id.is_empty() {
         return;
     }
-    let max_candidates = crate::highlight::settings::load(db).clip.max_candidates;
-    match super::competitor_run::run_compare(db, &room_id, task_id, max_candidates) {
+    match super::competitor_run::run_compare(db, &room_id, task_id) {
         Ok(report) => append_log(
             log_path,
             &format!(

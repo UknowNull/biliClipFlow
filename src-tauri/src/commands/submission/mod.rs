@@ -967,6 +967,48 @@ static PREUPLOAD_THROTTLE: OnceLock<AsyncMutex<HashMap<i64, Instant>>> = OnceLoc
 static TASK_UPLOAD_RATE_LIMITS: OnceLock<AsyncMutex<HashMap<String, TaskUploadRateLimitState>>> =
     OnceLock::new();
 
+/// 正在执行工作流的任务集合：同一任务同一时刻只允许一份工作流。
+/// 恢复入口和队列入口都会 spawn 工作流，没有互斥时两路并发启动，
+/// 剪辑/合并/分段全部跑双份，产生重复分P（实测 25 组 × 2 = 50 条）。
+static WORKFLOW_RUNNING_TASKS: OnceLock<AsyncMutex<HashSet<String>>> = OnceLock::new();
+
+/// 获取某个任务的「工作流执行权」。已在跑则返回 Err（含对方说明）。
+pub(super) async fn acquire_workflow_slot(task_id: &str) -> Result<WorkflowSlot, String> {
+    let set = WORKFLOW_RUNNING_TASKS
+        .get_or_init(|| AsyncMutex::new(HashSet::new()));
+    let mut guard = set.lock().await;
+    if guard.contains(task_id) {
+        return Err("该任务的工作流已在执行中，跳过本次重复启动".to_string());
+    }
+    guard.insert(task_id.to_string());
+    Ok(WorkflowSlot { task_id: task_id.to_string() })
+}
+
+/// 工作流执行权：Drop 时自动释放，防止异常路径忘记归还。
+pub(super) struct WorkflowSlot {
+    task_id: String,
+}
+
+impl Drop for WorkflowSlot {
+    fn drop(&mut self) {
+        let set = WORKFLOW_RUNNING_TASKS
+            .get_or_init(|| AsyncMutex::new(HashSet::new()));
+        // Drop 是同步的，用 try_lock 失败就由下一个 acquire 清理兜底：
+        // 若拿不到锁说明另一线程正持有（极少见），放一条延迟清理任务。
+        if let Ok(mut guard) = set.try_lock() {
+            guard.remove(&self.task_id);
+        } else {
+            let task_id = self.task_id.clone();
+            tauri::async_runtime::spawn(async move {
+                let set = WORKFLOW_RUNNING_TASKS
+                    .get_or_init(|| AsyncMutex::new(HashSet::new()));
+                let mut guard = set.lock().await;
+                guard.remove(&task_id);
+            });
+        }
+    }
+}
+
 struct UploadRateLimiter {
     consecutive_406: u32,
 }

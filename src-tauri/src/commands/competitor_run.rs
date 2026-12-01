@@ -6,7 +6,7 @@ use tauri::State;
 
 use super::competitor_compare::{
     ClipComparison, Coverage, ReasonLayer, attribute_missing, best_local_clip,
-    coverage_of, load_local_clips, locate_in_session, session_segments, suggestions_for,
+    coverage_of, load_local_clips, locate_in_session, locate_scored, session_segments, suggestions_for,
 };
 use crate::api::ApiResponse;
 use crate::db::Db;
@@ -87,40 +87,9 @@ fn load_competitor_rows(db: &Db, task_id: i64) -> Result<Vec<CompetitorRow>, Str
     .map_err(|err| format!("读取竞品切片失败: {}", err))
 }
 
-/// 读本场切片的候选与拒绝记录，用于分层归因。
-/// 候选信息记在 signals 字段里，没有记录时返回空（归因会落到第 1 层）。
-fn load_candidate_info(db: &Db, task_id: i64) -> (Vec<(f64, f64)>, Vec<(f64, f64)>) {
-    let candidates = db
-        .with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT start_offset, end_offset FROM live_clip_item \
-                 WHERE task_id = ?1 AND status = 'SUCCESS'",
-            )?;
-            let rows = stmt.query_map([task_id], |row| {
-                Ok((row.get::<_, f64>(0)?, row.get::<_, f64>(1)?))
-            })?;
-            rows.collect::<Result<Vec<_>, _>>()
-        })
-        .unwrap_or_default();
-    // 被大模型判为不切的记录：ai_status 标记为 REJECTED 的条目
-    let rejected = db
-        .with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT start_offset, end_offset FROM live_clip_item \
-                 WHERE task_id = ?1 AND ai_status = 'REJECTED'",
-            )?;
-            let rows = stmt.query_map([task_id], |row| {
-                Ok((row.get::<_, f64>(0)?, row.get::<_, f64>(1)?))
-            })?;
-            rows.collect::<Result<Vec<_>, _>>()
-        })
-        .unwrap_or_default();
-    (candidates, rejected)
-}
-
-/// 读取本场的 ASR 段落。缓存不存在时返回 None（此时所有竞品记为 SKIPPED）。
-fn load_session_segments(db: &Db, room_id: &str, task_id: i64) -> Option<Vec<(f64, f64, String)>> {
-    let record_ids: Vec<i64> = db
+/// 切片任务的录播分段 id，没有时返回 None
+fn load_task_record_ids(db: &Db, task_id: i64) -> Option<Vec<i64>> {
+    let ids: Vec<i64> = db
         .with_conn(|conn| {
             let raw: String = conn.query_row(
                 "SELECT record_ids FROM live_clip_task WHERE id = ?1",
@@ -130,9 +99,12 @@ fn load_session_segments(db: &Db, room_id: &str, task_id: i64) -> Option<Vec<(f6
             Ok(serde_json::from_str::<Vec<i64>>(&raw).unwrap_or_default())
         })
         .ok()?;
-    if record_ids.is_empty() {
-        return None;
-    }
+    (!ids.is_empty()).then_some(ids)
+}
+
+/// 读取本场的 ASR 段落。缓存不存在时返回 None（此时所有竞品记为 SKIPPED）。
+fn load_session_segments(db: &Db, room_id: &str, task_id: i64) -> Option<Vec<(f64, f64, String)>> {
+    let record_ids = load_task_record_ids(db, task_id)?;
     let pass = crate::highlight::load_cached_pass(db, room_id, &record_ids)?;
     let json = serde_json::to_value(&pass).ok()?;
     let segs = session_segments(&json);
@@ -143,8 +115,115 @@ fn load_session_segments(db: &Db, room_id: &str, task_id: i64) -> Option<Vec<(f6
     }
 }
 
-/// 执行一场完整的竞品对比
-pub fn run_compare(db: &Db, room_id: &str, task_id: i64, max_candidates: usize) -> Result<CompareReport, String> {
+/// 本场定位失败时，最多再到几个相邻场次里找
+const NEIGHBOR_SESSIONS: usize = 4;
+
+/// 改归属要求的粗定位得分：高于同场判定阈值，实测同场 0.51~1.00、错场 0.20~0.32
+const RELOCATE_THRESHOLD: f64 = 0.5;
+
+/// 同主播已完成的其他场次，按任务 id 与本任务的远近排序。
+/// 竞品常在直播进行中就投稿，按投稿时间归属会落到上一场，需要按内容改归属。
+/// 与本场共用分段的属于同一场，跳过；候选之间分段重叠时（同场多次切片）留分段多的那个。
+fn neighbor_sessions(db: &Db, room_id: &str, task_id: i64) -> Vec<i64> {
+    let rows: Vec<(i64, String)> = db
+        .with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, record_ids FROM live_clip_task \
+                 WHERE room_id = ?1 AND status = 'COMPLETED' \
+                 ORDER BY ABS(id - ?2) ASC, id DESC LIMIT 40",
+            )?;
+            let rows = stmt.query_map((room_id, task_id), |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<Result<Vec<_>, _>>()
+        })
+        .unwrap_or_default();
+    let own: Vec<i64> = db
+        .with_conn(|conn| conn.query_row("SELECT record_ids FROM live_clip_task WHERE id = ?1", [task_id], |r| r.get::<_, String>(0)))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    let mut kept: Vec<(i64, Vec<i64>)> = Vec::new();
+    for (id, raw) in rows {
+        let ids: Vec<i64> = serde_json::from_str(&raw).unwrap_or_default();
+        // 与本场共用分段的是同一场直播（对比按分段集合关联），不算别的场次
+        if id == task_id || ids.is_empty() || ids.iter().any(|r| own.contains(r)) {
+            continue;
+        }
+        let overlapping: Vec<usize> = (0..kept.len()).filter(|&i| kept[i].1.iter().any(|r| ids.contains(r))).collect();
+        if overlapping.is_empty() {
+            if kept.len() < NEIGHBOR_SESSIONS {
+                kept.push((id, ids));
+            }
+        } else if overlapping.iter().all(|&i| ids.len() > kept[i].1.len()) {
+            // 原位替换保持远近顺序，其余被覆盖的去掉
+            kept[overlapping[0]] = (id, ids);
+            for &i in overlapping[1..].iter().rev() {
+                kept.remove(i);
+            }
+        }
+    }
+    kept.into_iter().map(|(id, _)| id).collect()
+}
+
+/// 在相邻场次里定位竞品内容，取得分最高且过改归属阈值的场次，把竞品改归属过去，返回新任务 id。
+/// 相邻场次的转写按需加载并缓存在 `neighbors` 里，一次对比内只读一遍。
+fn relocate_to_neighbor(
+    db: &Db,
+    room_id: &str,
+    clip_id: i64,
+    competitor_text: &str,
+    duration_secs: f64,
+    neighbors: &mut Vec<(i64, Option<Option<Vec<(f64, f64, String)>>>)>,
+) -> Option<i64> {
+    let mut best: Option<(i64, f64)> = None;
+    for (tid, segs) in neighbors.iter_mut() {
+        let segs = segs.get_or_insert_with(|| load_session_segments(db, room_id, *tid));
+        let Some(segs) = segs.as_ref() else { continue };
+        // 锚点分过线才算这一场有这段内容，多场都有时按整段相似度挑最像的
+        if let Some((_, anchor, span)) = locate_scored(competitor_text, segs, duration_secs) {
+            if anchor >= RELOCATE_THRESHOLD && best.map_or(true, |(_, b)| span > b) {
+                best = Some((*tid, span));
+            }
+        }
+    }
+    let (tid, _) = best?;
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE competitor_clip SET task_id = ?1, \
+                session_key = COALESCE((SELECT session_key FROM live_clip_task WHERE id = ?1), ''), \
+                update_time = ?2 WHERE id = ?3",
+            (tid, now_rfc3339(), clip_id),
+        )
+    })
+    .ok()
+    .map(|_| tid)
+}
+
+/// 给人看的场次名：直播日期 + 直播标题（取该场第一个录播分段的标题），如「2026-11-28 来看番0.0」
+fn session_name(db: &Db, task_id: i64) -> String {
+    db.with_conn(|conn| {
+        conn.query_row(
+            "SELECT COALESCE(t.date_label, ''), \
+                    COALESCE((SELECT r.title FROM json_each(t.record_ids) j \
+                              JOIN live_record_task r ON r.id = j.value ORDER BY r.start_time LIMIT 1), '') \
+             FROM live_clip_task t WHERE t.id = ?1",
+            [task_id],
+            |r| Ok(format!("{} {}", r.get::<_, String>(0)?, r.get::<_, String>(1)?).trim().to_string()),
+        )
+    })
+    .unwrap_or_default()
+}
+
+/// 执行一场完整的竞品对比。定位失败的竞品若在相邻场次找到，改归属后顺带重出那一场的报告
+pub fn run_compare(db: &Db, room_id: &str, task_id: i64) -> Result<CompareReport, String> {
+    let (report, moved_to) = run_compare_once(db, room_id, task_id, true)?;
+    for target in moved_to {
+        // 改归属的场次单独重出报告；失败不影响本场
+        let _ = run_compare_once(db, room_id, target, false);
+    }
+    Ok(report)
+}
+
+fn run_compare_once(db: &Db, room_id: &str, task_id: i64, relocate: bool) -> Result<(CompareReport, Vec<i64>), String> {
     let room_id = room_id.trim();
     let rows = load_competitor_rows(db, task_id)?;
     if rows.is_empty() {
@@ -152,7 +231,10 @@ pub fn run_compare(db: &Db, room_id: &str, task_id: i64, max_candidates: usize) 
     }
     let local_clips = load_local_clips(db, task_id)?;
     let session_segs = load_session_segments(db, room_id, task_id);
-    let (candidate_ranges, rejected_ranges) = load_candidate_info(db, task_id);
+    let drops = load_task_record_ids(db, task_id).and_then(|ids| crate::highlight::load_drops(db, room_id, &ids));
+    let mut neighbors: Vec<(i64, Option<Option<Vec<(f64, f64, String)>>>)> = Vec::new();
+    let mut neighbors_loaded = false;
+    let mut moved_to: Vec<i64> = Vec::new();
 
     let mut items = Vec::with_capacity(rows.len());
     for row in &rows {
@@ -224,6 +306,20 @@ pub fn run_compare(db: &Db, room_id: &str, task_id: i64, max_candidates: usize) 
 
         let located = locate_in_session(&competitor_text, segs, row.duration_secs);
         let Some(range) = located else {
+            if relocate && !neighbors_loaded {
+                neighbors = neighbor_sessions(db, room_id, task_id).into_iter().map(|t| (t, None)).collect();
+                neighbors_loaded = true;
+            }
+            let moved = if relocate { relocate_to_neighbor(db, room_id, row.id, &competitor_text, row.duration_secs, &mut neighbors) } else { None };
+            if let Some(t) = moved {
+                if !moved_to.contains(&t) {
+                    moved_to.push(t);
+                }
+            }
+            let reason = match moved {
+                Some(t) => format!("内容在另一场次（{}），已改归属到该场次", session_name(db, t)),
+                None => "本场转写里找不到竞品内容，可能归属错了场次".into(),
+            };
             items.push(ClipComparison {
                 competitor_clip_id: row.id,
                 bvid: row.bvid.clone(),
@@ -240,7 +336,7 @@ pub fn run_compare(db: &Db, room_id: &str, task_id: i64, max_candidates: usize) 
                 iou: 0.0,
                 coverage: Coverage::Skip,
                 reason_layer: None,
-                reason: "本场转写里找不到竞品内容，可能归属错了场次".into(),
+                reason,
                 suggestions: Vec::new(),
                 status_note: String::new(),
                 mine_video_path: String::new(),
@@ -258,13 +354,7 @@ pub fn run_compare(db: &Db, room_id: &str, task_id: i64, max_candidates: usize) 
 
         let (reason_layer, reason, suggestions) = match coverage {
             Coverage::Zero => {
-                let (layer, msg) = attribute_missing(
-                    (range.start, range.end),
-                    segs,
-                    &candidate_ranges,
-                    &rejected_ranges,
-                    max_candidates,
-                );
+                let (layer, msg) = attribute_missing((range.start, range.end), segs, drops.as_deref());
                 let tips = suggestions_for(&layer, row.duration_secs, 0.0);
                 (Some(layer), msg, tips)
             }
@@ -362,7 +452,7 @@ pub fn run_compare(db: &Db, room_id: &str, task_id: i64, max_candidates: usize) 
 
     // 落库：报告明细写文件，数据库只存索引与计数
     persist_report(db, &report)?;
-    Ok(report)
+    Ok((report, moved_to))
 }
 
 fn status_label(status: &str) -> &'static str {
@@ -465,9 +555,8 @@ pub fn competitor_compare_run(
     room_id: String,
     task_id: i64,
 ) -> ApiResponse<CompareReport> {
-    let max_candidates = crate::highlight::settings::load(&state.db).clip.max_candidates;
     let log_path = state.log_path.clone();
-    match run_compare(&state.db, &room_id, task_id, max_candidates) {
+    match run_compare(&state.db, &room_id, task_id) {
         Ok(report) => {
             append_log(
                 log_path.as_path(),
@@ -535,10 +624,39 @@ mod tests {
     }
 
     #[test]
+    fn neighbor_sessions_skip_overlapping_and_unfinished() {
+        let db = mem_db();
+        let now = now_rfc3339();
+        db.with_conn(|conn| {
+            for (id, ids, status) in [
+                (93, "[1,2,3]", "COMPLETED"),
+                (95, "[10]", "COMPLETED"),
+                (96, "[2,3]", "COMPLETED"),  // 与 93 共用分段（同场第二次切片）
+                (97, "[20]", "FAILED"),      // 未完成
+                (98, "[30,31]", "COMPLETED"),
+                (99, "[31]", "COMPLETED"),   // 与 98 重叠，只留更近的一个
+            ] {
+                conn.execute(
+                    "INSERT INTO live_clip_task (id, room_id, record_ids, date_label, status, clip_count, create_time, update_time) \
+                     VALUES (?1, '25034104', ?2, '', ?3, 0, ?4, ?4)",
+                    (id, ids, status, &now),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(neighbor_sessions(&db, "25034104", 93), vec![95, 98]);
+        // 96 与 93 共用分段，是同一场：互相不算相邻场次
+        assert_eq!(neighbor_sessions(&db, "25034104", 96), vec![95, 98]);
+        // 从 95 看，93 与 96 重叠，留分段多的 93
+        assert_eq!(neighbor_sessions(&db, "25034104", 95), vec![93, 98]);
+    }
+
+    #[test]
     fn reports_error_when_no_competitor_clips() {
         let db = mem_db();
         seed_task(&db);
-        assert!(run_compare(&db, "25034104", 1, 30).is_err());
+        assert!(run_compare(&db, "25034104", 1).is_err());
     }
 
     #[test]
@@ -546,7 +664,7 @@ mod tests {
         let db = mem_db();
         seed_task(&db);
         seed_clip(&db, "DOWNLOADING");
-        let report = run_compare(&db, "25034104", 1, 30).unwrap();
+        let report = run_compare(&db, "25034104", 1).unwrap();
         assert_eq!(report.items.len(), 1);
         assert_eq!(report.items[0].coverage, Coverage::Skip);
         assert_eq!(report.skip_count, 1);
@@ -559,7 +677,7 @@ mod tests {
         seed_task(&db);
         seed_clip(&db, "DONE");
         // 没有 ASR 缓存 → 本场数据缺失
-        let report = run_compare(&db, "25034104", 1, 30).unwrap();
+        let report = run_compare(&db, "25034104", 1).unwrap();
         assert_eq!(report.skip_count, 1);
         assert!(report.items[0].reason.contains("识别数据已清理"));
         // 跳过项不计入覆盖率分母
@@ -573,7 +691,7 @@ mod tests {
         seed_task(&db);
         seed_clip(&db, "DOWNLOADING");
         seed_clip(&db, "DOWNLOADING");
-        let report = run_compare(&db, "25034104", 1, 30).unwrap();
+        let report = run_compare(&db, "25034104", 1).unwrap();
         assert_eq!(report.skip_count, 2);
         assert_eq!(report.coverage_rate, 0.0);
     }
@@ -583,7 +701,7 @@ mod tests {
         let db = mem_db();
         seed_task(&db);
         seed_clip(&db, "DOWNLOADING");
-        run_compare(&db, "25034104", 1, 30).unwrap();
+        run_compare(&db, "25034104", 1).unwrap();
         let loaded = load_report(&db, 1).unwrap();
         // 没有 source_file_path 时报告落盘路径为空，但索引仍应写入
         assert!(loaded.is_none(), "路径为空时报告明细读不回来，属预期");
@@ -604,8 +722,8 @@ mod tests {
         let db = mem_db();
         seed_task(&db);
         seed_clip(&db, "DOWNLOADING");
-        run_compare(&db, "25034104", 1, 30).unwrap();
-        run_compare(&db, "25034104", 1, 30).unwrap();
+        run_compare(&db, "25034104", 1).unwrap();
+        run_compare(&db, "25034104", 1).unwrap();
         let voided: i64 = db
             .with_conn(|conn| {
                 conn.query_row(
@@ -618,3 +736,4 @@ mod tests {
         assert_eq!(voided, 1, "旧报告应标记作废");
     }
 }
+
