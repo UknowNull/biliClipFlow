@@ -4,6 +4,7 @@ import { invokeCommand } from "../../lib/tauri";
 import SessionEventsModal from "./SessionEventsModal";
 import ImportRecordsModal from "./ImportRecordsModal";
 import CompetitorConfigModal from "./CompetitorConfigModal";
+import AsrCorrectionsModal from "./AsrCorrectionsModal";
 import CompetitorClipsView from "./CompetitorClipsView";
 import CompetitorCompareView from "./CompetitorCompareView";
 
@@ -106,6 +107,7 @@ function Spark({ heat }) {
 export default function RecordManageView({ anchor, records, loading, error, onBack, onOpenReview, onReload }) {
   const [importOpen, setImportOpen] = useState(false);
   const [competitorOpen, setCompetitorOpen] = useState(false);
+  const [correctionsOpen, setCorrectionsOpen] = useState(false);
   // 正在查看竞品对比的场次；为 null 时显示场次列表
   const [compareSession, setCompareSession] = useState(null);
   // 正在查看竞品切片列表的场次
@@ -344,6 +346,12 @@ export default function RecordManageView({ anchor, records, loading, error, onBa
           onClick={() => setCompetitorOpen(true)}
         >
           竞品分析
+        </button>
+        <button
+          className="h-9 rounded-lg border border-[rgba(31,79,184,0.32)] bg-[#EEF3FF] px-3 text-sm font-semibold text-[#1F4FB8] hover:bg-[#E3ECFF]"
+          onClick={() => setCorrectionsOpen(true)}
+        >
+          转写纠错
         </button>
         <button
           className={`h-9 rounded-lg border px-3 text-sm ${settingsOpen ? "border-blue-300 bg-blue-50 text-blue-700" : "border-black/10 bg-white text-[var(--ink)] hover:border-black/20"}`}
@@ -718,6 +726,13 @@ export default function RecordManageView({ anchor, records, loading, error, onBa
           roomId={anchor.uid}
           roomName={anchor.nickname}
           onClose={() => setCompetitorOpen(false)}
+        />
+      ) : null}
+      {correctionsOpen ? (
+        <AsrCorrectionsModal
+          roomId={anchor.uid}
+          roomName={anchor.nickname}
+          onClose={() => setCorrectionsOpen(false)}
         />
       ) : null}
       {eventsSession ? <SessionEventsModal roomId={anchor.uid} session={eventsSession} onClose={() => setEventsSession(null)} /> : null}

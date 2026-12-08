@@ -5,6 +5,7 @@
 
 pub mod asr;
 pub mod boundary;
+pub mod corrections;
 pub mod cutter;
 pub mod danmaku;
 pub mod dm_match;
@@ -420,6 +421,7 @@ async fn run_task(ctx: &Arc<ClipContext>, task_id: i64) -> Result<(usize, Vec<St
             })
             .await?;
             let mut p = p;
+            corrections::apply(&mut p.segments, &db, &room_id);
             apply_subtitle_edits(&mut p.segments, &load_subtitle_edits(&clips_dir.join(".cache"), &ids_key));
             let scs: Vec<(f64, String)> = events.iter().filter(|e| e.kind == danmaku::DanmakuKind::SuperChat).map(|e| (e.t, e.text.clone())).collect();
             boundary::mark_sc_readings(&mut p.segments, &scs);
@@ -991,6 +993,7 @@ pub fn session_context(db: &Db, room_id: &str, record_ids: &[i64], include_trans
             if let Some(texts) = read(format!("refine_{}_{}_{}.json", ASR_CACHE_VERSION, ids_key, key)).and_then(|b| serde_json::from_slice::<Vec<Option<String>>>(&b).ok()) {
                 pass.segments.iter_mut().zip(texts).for_each(|(s, t)| s.zh_text = t);
             }
+            corrections::apply(&mut pass.segments, db, room_id);
             let edits = load_subtitle_edits(&cache, &ids_key);
             segments = pass
                 .segments
@@ -1188,6 +1191,7 @@ pub fn load_cached_pass(db: &Db, room_id: &str, record_ids: &[i64]) -> Option<Fu
     {
         pass.segments.iter_mut().zip(texts).for_each(|(s, t)| s.zh_text = t);
     }
+    corrections::apply(&mut pass.segments, db, room_id);
     apply_subtitle_edits(&mut pass.segments, &load_subtitle_edits(&cache, &ids_key));
     pass.segments.sort_by(|a, b| a.start.total_cmp(&b.start));
     Some(pass)

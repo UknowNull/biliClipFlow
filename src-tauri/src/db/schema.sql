@@ -461,7 +461,8 @@ CREATE TABLE IF NOT EXISTS live_room_settings (
   clip_profile TEXT NOT NULL DEFAULT 'reaction',
   voiceprint TEXT,
   auto_clip INTEGER,
-  auto_clip_since TEXT
+  auto_clip_since TEXT,
+  asr_corrections TEXT
 );
 
 CREATE TABLE IF NOT EXISTS live_record_task (

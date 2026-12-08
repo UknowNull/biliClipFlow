@@ -311,6 +311,8 @@ impl Db {
             "ALTER TABLE live_room_settings ADD COLUMN auto_clip_since TEXT",
             [],
         );
+        // 主播的转写纠错表（JSON 数组），见 highlight::corrections
+        let _ = conn.execute("ALTER TABLE live_room_settings ADD COLUMN asr_corrections TEXT", []);
         let _ = conn.execute(
             "ALTER TABLE live_record_task ADD COLUMN remux_status TEXT",
             [],

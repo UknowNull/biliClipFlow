@@ -379,7 +379,7 @@ export default function CompetitorConfigModal({ roomId, roomName, onClose }) {
 }
 
 /** 关键字编辑：回车添加，点击 × 删除 */
-function KeywordEditor({ label, hint, keywords, onAdd, onRemove }) {
+export function KeywordEditor({ label, hint, keywords, onAdd, onRemove }) {
   const [draft, setDraft] = useState("");
   return (
     <div>

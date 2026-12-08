@@ -277,6 +277,8 @@ pub fn run() {
             commands::auto_clip::anchor_clip_profile_get,
             commands::auto_clip::anchor_clip_profile_set,
             commands::auto_clip::anchor_voiceprint_get,
+            commands::auto_clip::anchor_asr_corrections_get,
+            commands::auto_clip::anchor_asr_corrections_set,
             commands::competitor::competitor_up_list,
             commands::competitor::competitor_up_save,
             commands::competitor::competitor_up_delete,
