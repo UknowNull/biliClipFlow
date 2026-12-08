@@ -159,7 +159,9 @@ fn set_stage(db: &Db, task_id: i64, stage: &str, progress: f64) {
 
 async fn run_task_guarded(ctx: &Arc<ClipContext>, task_id: i64) {
     append_log(&ctx.app_log_path, &format!("auto_clip_task_start task_id={}", task_id));
+    let usage_start = llm::usage_snapshot();
     let result = run_task(ctx, task_id).await;
+    append_log(&ctx.app_log_path, &format!("auto_clip_usage task_id={} {}", task_id, llm::usage_since(&usage_start)));
     let now = now_rfc3339();
     let (status, count, message) = match &result {
         Ok((count, warnings)) => ("COMPLETED", *count as i64, (!warnings.is_empty()).then(|| format!("提示：{}", warnings.join("；")))),
@@ -429,7 +431,7 @@ async fn run_task(ctx: &Arc<ClipContext>, task_id: i64) -> Result<(usize, Vec<St
             for (idx, dm) in dm_match::match_readings(&p.segments, &events) {
                 p.segments[idx].dm = Some(dm);
             }
-            topic_clips(ctx, task_id, &cfg, &mode, profile, &room_title, &streamer, &p, &events, has_danmaku, session_secs, &spans, &clips_dir, &ids_key, &mut warnings).await?
+            topic_clips(ctx, task_id, &cfg, &mode, profile, &room_title, &streamer, &competitor_title_examples(&db, &room_id), &p, &events, has_danmaku, session_secs, &spans, &clips_dir, &ids_key, &mut warnings).await?
         }
         (_, p) => {
             // 没走大模型：删掉上次留下的丢弃记录，免得竞品对比按旧记录归因
@@ -447,7 +449,7 @@ async fn run_task(ctx: &Arc<ClipContext>, task_id: i64) -> Result<(usize, Vec<St
 
     // 剪辑
     set_stage(&db, task_id, "CUT", 85.0);
-    remove_previous_clips(&db, task_id, &room_id, &ids_json);
+    remove_previous_clips(&db, &room_id, &ids_json);
     std::fs::create_dir_all(&clips_dir).map_err(|e| format!("创建切片目录失败: {}", e))?;
     let total = picked.len();
     let mut made = 0;
@@ -509,6 +511,29 @@ pub fn load_drops(db: &Db, room_id: &str, record_ids: &[i64]) -> Option<Vec<Clip
 }
 /// 主播说话占比低于该值的话题不出片：切片以主播发言为主，主播几乎没说话的原片段落再精彩也不要
 const MIN_STREAMER_RATIO: f64 = 0.2;
+/// 打游戏时大段静音和音效会压低占比：有人说话的时间里主播占到这个比例、
+/// 且主播说话不少于 MIN_DOMINANT_RATIO 时也出片；看番时原片对白占大头，过不了这条
+const MIN_STREAMER_SHARE: f64 = 0.6;
+const MIN_DOMINANT_RATIO: f64 = 0.1;
+
+/// 精修后不到初选的三分之一、且不到这么多秒，视为选错了结束行
+const REFINE_SHRINK_MIN_SECS: f64 = 30.0;
+fn shrunk_too_much(proposed: Range, refined: Range) -> bool {
+    refined.len() < proposed.len() / 3.0 && refined.len() < REFINE_SHRINK_MIN_SECS
+}
+
+/// 主播说话是否够多；不够时返回写进丢弃记录的说明
+fn streamer_shortfall(range: Range, segments: &[asr::AsrSegment]) -> Option<String> {
+    let ratio = boundary::streamer_ratio(range, segments);
+    if ratio >= MIN_STREAMER_RATIO {
+        return None;
+    }
+    let share = boundary::streamer_speech_share(range, segments);
+    if share >= MIN_STREAMER_SHARE && ratio >= MIN_DOMINANT_RATIO {
+        return None;
+    }
+    Some(format!("主播说话占比 {:.0}%，有人说话时主播占 {:.0}%", ratio * 100.0, share * 100.0))
+}
 /// 单块输出被截断后最多续切几轮
 const MAX_CONTINUE_ROUNDS: usize = 2;
 /// 截断点离块尾不足该秒数就不续切（下一块的重叠部分会覆盖）
@@ -526,6 +551,7 @@ async fn topic_clips(
     profile: Profile,
     room_title: &str,
     streamer: &str,
+    title_examples: &str,
     p: &FullPass,
     events: &[DanmakuEvent],
     has_danmaku: bool,
@@ -554,6 +580,8 @@ async fn topic_clips(
     let (titles, max_secs, total) = (cfg.clip.title_candidates, cfg.clip.max_duration_secs, jobs.len());
     let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let per_min_ref = &per_min;
+    let terms = if has_danmaku { signals::window_terms(events) } else { Vec::new() };
+    let terms_ref = &terms;
     let run_chunk = |a: f64, b: f64| {
         let (llm_cfg, mode, title, streamer, db, done, log) =
             (Arc::clone(&llm_cfg), Arc::clone(&shared_mode), Arc::clone(&shared_title), Arc::clone(&shared_streamer), Arc::clone(&ctx.db), Arc::clone(&done), Arc::clone(&ctx.app_log_path));
@@ -569,8 +597,18 @@ async fn topic_clips(
                 if lines.is_empty() {
                     break;
                 }
-                let dm = if has_danmaku { signals::danmaku_lines(events, per_min_ref, from, b) } else { "（无弹幕数据）".to_string() };
-                let input = ChunkInput { room_title: &title, streamer: &streamer, transcript: &lines, danmaku: &dm, max_secs };
+                let dm = if has_danmaku {
+                    let mut dm = signals::danmaku_lines(events, per_min_ref, from, b);
+                    let kw = signals::terms_lines(terms_ref, from, b);
+                    if !kw.is_empty() {
+                        dm.push_str("\n\n弹幕关键词（每 2 分钟观众集中提到、平时少见的词，人名、作品名、游戏名多在其中，写法以这里为准）：\n");
+                        dm.push_str(&kw);
+                    }
+                    dm
+                } else {
+                    "（无弹幕数据）".to_string()
+                };
+                let input = ChunkInput { room_title: &title, streamer: &streamer, transcript: &lines, danmaku: &dm, max_secs, title_examples };
                 let mut r = llm::segment_topics(&llm_cfg, &mode, profile, titles, &input).await;
                 // 偶发的鉴权失败、输出不是 JSON，重试一次
                 if let Err(e) = &r {
@@ -665,11 +703,10 @@ async fn topic_clips(
                 continue;
             }
             // 主播占比按秒计算，夹在原片里的主播插话也计入；大模型常忽略「原片」标注，这里用数据兜底
-            let ratio = boundary::streamer_ratio(range, &p.segments);
-            if ratio < MIN_STREAMER_RATIO {
+            if let Some(why) = streamer_shortfall(range, &p.segments) {
                 low_streamer += 1;
-                drops.push(drop(range.start, range.end, "low_streamer", clip.titles.first(), &format!("主播说话占比 {:.0}%", ratio * 100.0)));
-                append_log(&ctx.app_log_path, &format!("auto_clip_low_streamer task_id={} start={:.0} ratio={:.2} title={:?}", task_id, range.start, ratio, clip.titles.first()));
+                drops.push(drop(range.start, range.end, "low_streamer", clip.titles.first(), &why));
+                append_log(&ctx.app_log_path, &format!("auto_clip_low_streamer task_id={} start={:.0} {} title={:?}", task_id, range.start, why, clip.titles.first()));
                 continue;
             }
             let verified = llm::evidence_valid(&clip.evidence, &plain);
@@ -682,18 +719,20 @@ async fn topic_clips(
 
     // 精修：每条候选单独交给大模型，看前后文重新定起止、判断值不值得切并分档
     let chat_times: Vec<f64> = events.iter().filter(|e| matches!(e.kind, danmaku::DanmakuKind::Chat | danmaku::DanmakuKind::SuperChat)).map(|e| e.t).collect();
+    let (fixes_ok, fixes_bad) = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0));
     let total = cands.len();
     let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let refined: Vec<(TopicClip, Range, Span, bool, Option<llm::Refined>)> = stream::iter(cands)
         .map(|(clip, range, span, verified)| {
             let (llm_cfg, mode, streamer, db, done, log) = (Arc::clone(&llm_cfg), Arc::clone(&shared_mode), Arc::clone(&shared_streamer), Arc::clone(&ctx.db), Arc::clone(&done), Arc::clone(&ctx.app_log_path));
             let (idx, lines) = numbered_window(&p.segments, &chat_times, range.start - REFINE_PAD_SECS, range.end + REFINE_PAD_SECS);
+            let terms = signals::terms_lines(terms_ref, range.start - REFINE_PAD_SECS, range.end + REFINE_PAD_SECS);
             async move {
                 let mut r = Err("没有转写".to_string());
                 if !idx.is_empty() {
                     let first = idx.iter().position(|&i| p.segments[i].end > range.start).unwrap_or(0);
                     let last = idx.iter().rposition(|&i| p.segments[i].start < range.end).unwrap_or(idx.len() - 1).max(first);
-                    let input = llm::RefineInput { streamer: &streamer, topic: clip.titles.first().map(String::as_str).unwrap_or(""), reason: &clip.reason, lines: &lines, proposed: (first, last), last_line: idx.len() - 1 };
+                    let input = llm::RefineInput { streamer: &streamer, topic: clip.titles.first().map(String::as_str).unwrap_or(""), cover: &clip.cover_text, reason: &clip.reason, lines: &lines, proposed: (first, last), last_line: idx.len() - 1, terms: &terms };
                     r = llm::refine_clip(&llm_cfg, &mode, profile, &input).await;
                     if r.is_err() {
                         r = llm::refine_clip(&llm_cfg, &mode, profile, &input).await;
@@ -717,13 +756,24 @@ async fn topic_clips(
         })
         .buffer_unordered(cfg.llm.max_concurrency)
         .map(|(clip, range, span, verified, r)| {
-            let r = r.map(|(x, idx)| {
+            let r = r.map(|(mut x, idx)| {
                 let new = boundary::snap(Range { start: p.segments[idx[x.start_line]].start, end: p.segments[idx[x.end_line]].end }, span, &p.segments);
-                let range = Range { start: new.start.max(span.start), ..boundary::fit_sc(new, &p.segments) };
+                let mut new_range = Range { start: new.start.max(span.start), ..boundary::fit_sc(new, &p.segments) };
+                // 精修把话题缩到原来的三分之一以下、又不到 30 秒，多半是选错了结束行（理由里还写着完整的事），
+                // 退回初选起止，标题、封面字也用初选的
+                if shrunk_too_much(range, new_range) {
+                    append_log(&ctx.app_log_path, &format!("auto_clip_refine_shrink_reject task_id={} start={:.0} from={:.0}s to={:.0}s", task_id, range.start, range.len(), new_range.len()));
+                    new_range = range;
+                    x.title.clear();
+                    x.cover_text.clear();
+                }
+                let range = new_range;
                 // LLM 字幕纠错：orig 与转写原文一字不差、该句没有人工修订才写入评阅页修订缓存；
                 // 多条候选重复引用同一句由 edits map 去重，人工编辑永远优先
                 if !x.text_fixes.is_empty() {
-                    save_llm_text_fixes(clips_dir, ids_key, &p.segments, &idx, &x.text_fixes);
+                    let (ok, bad) = save_llm_text_fixes(clips_dir, ids_key, &p.segments, &idx, &x.text_fixes);
+                    fixes_ok.fetch_add(ok, std::sync::atomic::Ordering::Relaxed);
+                    fixes_bad.fetch_add(bad, std::sync::atomic::Ordering::Relaxed);
                 }
                 (x, range)
             });
@@ -733,6 +783,7 @@ async fn topic_clips(
         .await;
 
     let mut dropped = 0;
+    let (mut retitled, mut recovered) = (0, 0);
     let mut out = Vec::new();
     for (clip, range, _span, verified, r) in refined {
         // 精修失败的保留初选范围，按 B 档处理
@@ -743,6 +794,21 @@ async fn topic_clips(
             append_log(&ctx.app_log_path, &format!("auto_clip_refine_drop task_id={} start={:.0} title={:?} reason={:?}", task_id, range.start, clip.titles.first(), r.as_ref().map(|x| &x.reason)));
             continue;
         }
+        // 精修核对过的标题、封面字：第一个标题换成精修给的（原来的留作备选），封面字直接替换
+        let mut clip = clip;
+        if let Some(x) = r.as_ref() {
+            let title = x.title.trim();
+            if !title.is_empty() && clip.titles.first().map(String::as_str) != Some(title) {
+                clip.titles.retain(|t| t != title);
+                clip.titles.insert(0, title.to_string());
+                retitled += 1;
+            }
+            let cover = x.cover_text.trim();
+            if !cover.is_empty() && cover != clip.cover_text {
+                clip.cover_text = cover.to_string();
+                recovered += 1;
+            }
+        }
         // 精修可能沿话题往后延很多，按设置的最长时长截断
         let max_len = cfg.clip.max_duration_secs as f64;
         let range = if range.len() > max_len { Range { start: range.start, end: range.start + max_len } } else { range };
@@ -751,9 +817,9 @@ async fn topic_clips(
             drops.push(drop(range.start, range.end, "too_short", clip.titles.first(), ""));
             continue;
         }
-        if ratio < MIN_STREAMER_RATIO {
+        if let Some(why) = streamer_shortfall(range, &p.segments) {
             low_streamer += 1;
-            drops.push(drop(range.start, range.end, "low_streamer", clip.titles.first(), &format!("主播说话占比 {:.0}%", ratio * 100.0)));
+            drops.push(drop(range.start, range.end, "low_streamer", clip.titles.first(), &why));
             continue;
         }
         // 先按档位排序，同档内按弹幕热度
@@ -784,6 +850,45 @@ async fn topic_clips(
             clip: Some(clip),
         });
     }
+    // 封面字去掉 emoji；为空或超出行数、字数的单独重写（只看这条切片的逐句转写、弹幕数和观众刷得最多的弹幕），
+    // 避免封面字被压得太小；重写失败的保留原样
+    for c in out.iter_mut().filter_map(|p| p.clip.as_mut()) {
+        c.cover_text = llm::clean_cover_text(&c.cover_text);
+    }
+    let need: Vec<usize> = (0..out.len()).filter(|&i| out[i].clip.as_ref().is_some_and(|c| !llm::cover_text_ok(&c.cover_text))).collect();
+    let need_count = need.len();
+    let covers: Vec<(usize, Result<String, String>)> = stream::iter(need)
+        .map(|i| {
+            let (llm_cfg, mode, streamer) = (Arc::clone(&llm_cfg), Arc::clone(&shared_mode), Arc::clone(&shared_streamer));
+            let range = out[i].range;
+            let titles = out[i].clip.as_ref().map(|c| c.titles.clone()).unwrap_or_default();
+            let (_, lines) = numbered_window(&p.segments, &chat_times, range.start, range.end);
+            let danmaku = clip_danmaku_digest(events, range.start, range.end);
+            let terms = signals::terms_lines(terms_ref, range.start, range.end);
+            async move {
+                let input = llm::CoverInput { streamer: &streamer, titles: &titles, lines: &lines, danmaku: &danmaku, terms: &terms };
+                (i, llm::write_cover(&llm_cfg, &mode, &input).await)
+            }
+        })
+        .buffer_unordered(cfg.llm.max_concurrency)
+        .collect()
+        .await;
+    let mut cover_ok = 0;
+    for (i, r) in covers {
+        match r {
+            Ok(text) => {
+                cover_ok += 1;
+                if let Some(c) = out[i].clip.as_mut() {
+                    c.cover_text = text;
+                }
+            }
+            Err(e) => append_log(&ctx.app_log_path, &format!("auto_clip_cover_error task_id={} start={:.0} err={}", task_id, out[i].range.start, e)),
+        }
+    }
+    if need_count > 0 {
+        append_log(&ctx.app_log_path, &format!("auto_clip_cover_rewrite task_id={} need={} ok={}", task_id, need_count, cover_ok));
+    }
+    append_log(&ctx.app_log_path, &format!("auto_clip_refine_retitle task_id={} title_changed={} cover_changed={}", task_id, retitled, recovered));
     if dropped > 0 {
         warnings.push(format!("{} 条候选精修后判定不值得切", dropped));
     }
@@ -795,9 +900,9 @@ async fn topic_clips(
         warnings.push(format!("{} 段转写大模型切分失败，这部分没有切片", failed));
     }
     if low_streamer > 0 {
-        warnings.push(format!("{} 个话题主播说话占比不足 {:.0}%，未出片", low_streamer, MIN_STREAMER_RATIO * 100.0));
+        warnings.push(format!("{} 个话题主播说话太少，未出片", low_streamer));
     }
-    append_log(&ctx.app_log_path, &format!("auto_clip_topics task_id={} topics={}", task_id, out.len()));
+    append_log(&ctx.app_log_path, &format!("auto_clip_topics task_id={} topics={} text_fixes={} text_fixes_rejected={}", task_id, out.len(), fixes_ok.into_inner(), fixes_bad.into_inner()));
     let _ = std::fs::write(drops_path(clips_dir, ids_key), serde_json::to_vec(&drops).unwrap_or_default());
     Ok(out)
 }
@@ -1080,39 +1185,72 @@ pub fn save_subtitle_edit(db: &Db, room_id: &str, record_ids: &[i64], key: &str,
     std::fs::write(&path, serde_json::to_vec(&edits).unwrap_or_default()).map_err(|e| format!("保存字幕修订失败: {}", e))
 }
 
-/// 把大模型的字幕纠错建议写进评阅页修订缓存。逐条校验：行号越界丢弃、orig 与该句转写原文
-/// 一字不差才采纳（防模型乱改）、已有人工修订的句子不覆盖（人工编辑永远优先）。
-/// 同一句被多条候选引用时自然去重。任何失败静默跳过（建议不落地不影响出片）。
+/// 切片里观众刷得最多的弹幕（同一句按出现次数合并，取前 12 条）和 SC 原文，供写封面字找笑点；
+/// 观众反应一般比主播晚几秒，结尾多看 8 秒
+fn clip_danmaku_digest(events: &[DanmakuEvent], start: f64, end: f64) -> String {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+    let mut scs: Vec<String> = Vec::new();
+    for e in events.iter().filter(|e| e.t >= start && e.t <= end + 8.0) {
+        let text = e.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        match e.kind {
+            danmaku::DanmakuKind::SuperChat => scs.push(format!("SC：{}", text)),
+            danmaku::DanmakuKind::Chat => {
+                let n = counts.entry(text.to_string()).or_insert(0);
+                if *n == 0 {
+                    order.push(text.to_string());
+                }
+                *n += 1;
+            }
+            _ => {}
+        }
+    }
+    order.sort_by(|a, b| counts[b].cmp(&counts[a]));
+    let mut out: Vec<String> = order.into_iter().take(12).map(|t| if counts[&t] > 1 { format!("{} ×{}", t, counts[&t]) } else { t }).collect();
+    out.extend(scs.into_iter().take(5));
+    out.join("\n")
+}
+
+/// 把大模型的字幕纠错建议写进评阅页修订缓存，返回（采纳数, 不采纳数）。逐条校验：行号越界丢弃、
+/// orig 要对得上该句转写且只是小改才采纳（见 llm::text_fix_acceptable，防模型乱改）、
+/// 已有修订的句子不覆盖（人工编辑永远优先）。同一句被多条候选引用时自然去重。写文件失败静默跳过。
 fn save_llm_text_fixes(
     clips_dir: &Path,
     ids_key: &str,
     segments: &[asr::AsrSegment],
     idx: &[usize],
     fixes: &[llm::TextFix],
-) {
+) -> (usize, usize) {
     let cache = clips_dir.join(".cache");
     let path = cache.join(format!("subtitle_edits_{}.json", ids_key));
     let mut edits: HashMap<String, SubtitleEdit> =
         std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    let mut changed = false;
+    let (mut ok, mut bad) = (0, 0);
     for f in fixes {
-        let Some(&seg_idx) = idx.get(f.start_line) else { continue };
-        let Some(seg) = segments.get(seg_idx) else { continue };
+        let Some(seg) = idx.get(f.start_line).and_then(|&i| segments.get(i)) else {
+            bad += 1;
+            continue;
+        };
         let key = subtitle_key(seg);
         if edits.contains_key(&key) {
             continue;
         }
-        if f.orig.trim() != seg.best_text().trim() || f.fixed.trim().is_empty() || f.orig.trim() == f.fixed.trim() {
+        if !llm::text_fix_acceptable(seg.best_text(), &f.orig, &f.fixed) {
+            bad += 1;
             continue;
         }
         edits.insert(key, SubtitleEdit::Text(f.fixed.trim().to_string()));
-        changed = true;
+        ok += 1;
     }
-    if changed {
+    if ok > 0 {
         if let Err(e) = std::fs::create_dir_all(&cache).and_then(|_| std::fs::write(&path, serde_json::to_vec(&edits).unwrap_or_default())) {
             println!("[text_fixes] 写入纠错建议失败: {}", e);
         }
     }
+    (ok, bad)
 }
 
 /// 每分钟弹幕人数；解析整场弹幕较慢，结果缓存到切片目录，弹幕文件更新后重新计算
@@ -1257,10 +1395,13 @@ pub async fn refine_clip_once(
     let input = llm::RefineInput {
         streamer: &streamer,
         topic: &topic,
+        // 单条重提只改起止，标题、封面字可能已人工改过，不回写，也不给模型参照
+        cover: "",
         reason: &reason,
         lines: &lines,
         proposed: (first, last),
         last_line: idx.len() - 1,
+        terms: "",
     };
     let mode = if cfg.llm.structured_output == "auto" {
         llm::test_connection(&cfg.llm).await.mode
@@ -1389,6 +1530,56 @@ fn room_meta(db: &Db, room_id: &str, first_record: Option<i64>) -> (String, Prof
     (title, Profile::parse(&profile), nickname)
 }
 
+/// 标题参考：该主播竞品切片的最近标题（去掉【…】标注）。只取带！？或逗号、8 字以上的叙事型标题，
+/// 「音声碎片」「清唱几句《若梦》」这类栏目式短标题不教写法；没配竞品时为空、用通用示例
+const TITLE_EXAMPLE_COUNT: usize = 8;
+fn competitor_title_examples(db: &Db, room_id: &str) -> String {
+    let titles: Vec<String> = db
+        .with_conn(|c| {
+            let mut stmt = c.prepare("SELECT title FROM competitor_clip WHERE room_id = ?1 AND title != '' ORDER BY pub_time DESC LIMIT 60")?;
+            let rows = stmt.query_map([room_id], |r| r.get::<_, String>(0))?;
+            rows.collect()
+        })
+        .unwrap_or_default();
+    let mut out: Vec<String> = Vec::new();
+    for t in titles {
+        let t = strip_bracket_tags(&t);
+        if t.chars().count() >= 8 && t.contains(['！', '？', '!', '?', '，']) && !out.contains(&t) {
+            out.push(t);
+        }
+        if out.len() >= TITLE_EXAMPLE_COUNT {
+            break;
+        }
+    }
+    out.join("\n")
+}
+
+/// 去掉标题里的【…】标注（主播名、栏目名）
+fn strip_bracket_tags(title: &str) -> String {
+    let mut out = String::new();
+    let mut depth = 0;
+    for ch in title.chars() {
+        match ch {
+            '【' => depth += 1,
+            '】' if depth > 0 => depth -= 1,
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out.trim().to_string()
+}
+
+/// 切片标题统一以「【主播昵称】」开头（与竞品格式一致），评阅页和投稿看到的都是完整标题；
+/// 已经以【主播昵称】开头的不再加（模型自带的【栏目】标注照样补上主播名），没有昵称时原样返回
+fn with_streamer_prefix(title: &str, streamer: &str) -> String {
+    let (title, streamer) = (title.trim(), streamer.trim());
+    let prefix = format!("【{}】", streamer);
+    if streamer.is_empty() || title.starts_with(&prefix) {
+        return title.to_string();
+    }
+    format!("{}{}", prefix, title)
+}
+
 /// 标题等发布文案里的违禁词：大模型会复述直播原话，原话里的低俗/辱骂词跟着进标题
 /// 会在 B 站投稿审核被拦。入库前打码，长词优先替换（避免单字先把复合词拆坏）。
 const BANNED_TITLE_WORDS: &[&str] = &[
@@ -1461,26 +1652,16 @@ fn grade_by_rank(picked: &mut [Picked]) {
     }
 }
 
-/// 切片标题统一以「【主播昵称】」开头（与竞品格式一致），评阅页和投稿看到的都是完整标题；
-/// 已经以【主播昵称】开头的不再加（模型自带的【栏目】标注照样补上主播名），没有昵称时原样返回
-fn with_streamer_prefix(title: &str, streamer: &str) -> String {
-    let (title, streamer) = (title.trim(), streamer.trim());
-    let prefix = format!("【{}】", streamer);
-    if streamer.is_empty() || title.starts_with(&prefix) {
-        return title.to_string();
-    }
-    format!("{}{}", prefix, title)
-}
-
-/// 删除同一批录播此前任务产生的切片文件与记录（重跑时替换旧结果）
-fn remove_previous_clips(db: &Db, task_id: i64, room_id: &str, ids_json: &str) {
+/// 删除同一批录播此前产生的切片文件与记录（重跑时替换旧结果）。
+/// 本任务自己的也删：任务中途被打断（如应用重启）后重新执行时，上次剪到一半的切片会残留
+fn remove_previous_clips(db: &Db, room_id: &str, ids_json: &str) {
     let old: Vec<(i64, String)> = db
         .with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT i.id, i.file_path FROM live_clip_item i JOIN live_clip_task t ON t.id = i.task_id \
-                 WHERE t.room_id = ?1 AND t.record_ids = ?2 AND t.id <> ?3",
+                 WHERE t.room_id = ?1 AND t.record_ids = ?2",
             )?;
-            let rows = stmt.query_map((room_id, ids_json, task_id), |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let rows = stmt.query_map((room_id, ids_json), |r| Ok((r.get(0)?, r.get(1)?)))?;
             rows.collect()
         })
         .unwrap_or_default();
@@ -1652,6 +1833,27 @@ fn auto_trigger(ctx: &ClipContext) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn refine_shrink_guard() {
+        let r = |a: f64, b: f64| super::Range { start: a, end: b };
+        // 3 分钟的话题缩成 13 秒：退回
+        assert!(super::shrunk_too_much(r(612.0, 800.0), r(612.0, 626.0)));
+        // 缩到三分之一以下但仍有 40 秒：信精修
+        assert!(!super::shrunk_too_much(r(0.0, 300.0), r(0.0, 40.0)));
+        // 短候选再缩短一点：信精修
+        assert!(!super::shrunk_too_much(r(0.0, 30.0), r(0.0, 20.0)));
+    }
+
+    #[test]
+    fn competitor_titles_drop_bracket_tags() {
+        assert_eq!(super::strip_bracket_tags("【明前奶绿】心疼娜娜米被造谣流泪"), "心疼娜娜米被造谣流泪");
+        assert_eq!(super::strip_bracket_tags("清唱几句《若梦》【明前奶绿】"), "清唱几句《若梦》");
+        let db = crate::db::Db::new(std::path::PathBuf::from(":memory:")).unwrap();
+        assert_eq!(super::competitor_title_examples(&db, "r1"), "");
+        assert!(super::llm::title_examples("").contains("恐怖游戏"));
+        assert_eq!(super::llm::title_examples("甲乙丙\n丁戊己"), "- 甲乙丙\n- 丁戊己");
+    }
+
     #[test]
     fn title_gets_streamer_prefix_once() {
         assert_eq!(super::with_streamer_prefix("谁家直播间发全勤奖！", "明前奶绿"), "【明前奶绿】谁家直播间发全勤奖！");

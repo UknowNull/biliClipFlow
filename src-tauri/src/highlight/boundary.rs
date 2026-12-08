@@ -108,25 +108,32 @@ pub fn snap(proposed: Range, span: Span, segments: &[AsrSegment]) -> Range {
     Range { start, end: (end + TAIL_SECS).min(span.end) }
 }
 
-/// 主播中文说话时长占区间的比例；念 SC 是在读观众的话，不算主播自己的内容（夹着自己的话的算一半）
+/// 区间内（主播自己说话秒数, 所有人说话秒数），按分段与区间的重叠比例折算。
+/// 念 SC 是在读观众的话，不算主播自己的内容（夹着自己的话的算一半）
+fn speech_seconds(range: Range, segments: &[AsrSegment]) -> (f64, f64) {
+    segments.iter().filter(|s| s.end > s.start).fold((0.0, 0.0), |(own_sum, all), s| {
+        let overlap = (s.end.min(range.end) - s.start.max(range.start)).max(0.0) / (s.end - s.start);
+        let own = match &s.sc {
+            Some(sc) if sc.pure => 0.0,
+            Some(_) => 0.5,
+            None => 1.0,
+        };
+        (own_sum + own * s.streamer_seconds().max(0.0) * overlap, all + (s.end - s.start) * overlap)
+    })
+}
+
+/// 主播中文说话时长占区间的比例
 pub fn streamer_ratio(range: Range, segments: &[AsrSegment]) -> f64 {
     if range.len() <= 0.0 {
         return 0.0;
     }
-    // 分段内主播说话时长按与区间的重叠比例折算
-    let speech: f64 = segments
-        .iter()
-        .filter(|s| s.end > s.start)
-        .map(|s| {
-            let own = match &s.sc {
-                Some(sc) if sc.pure => 0.0,
-                Some(_) => 0.5,
-                None => 1.0,
-            };
-            own * s.streamer_seconds() * (s.end.min(range.end) - s.start.max(range.start)).max(0.0) / (s.end - s.start)
-        })
-        .sum();
-    speech / range.len()
+    speech_seconds(range, segments).0 / range.len()
+}
+
+/// 有人说话的时间里主播所占的比例：静音、游戏音效、没转写出来的唱歌都不计入分母
+pub fn streamer_speech_share(range: Range, segments: &[AsrSegment]) -> f64 {
+    let (own, all) = speech_seconds(range, segments);
+    if all > 0.0 { own / all } else { 0.0 }
 }
 
 /// SC 被念出来的时间可能比发送晚很久，在发送后这段时间内找
@@ -274,6 +281,19 @@ mod tests {
             sc: None,
             dm: None,
         }
+    }
+
+    #[test]
+    fn speech_share_ignores_silence_but_counts_original_audio() {
+        let with = |start: f64, end: f64, secs: f64| AsrSegment { streamer_secs: Some(secs), ..seg(start, end, "Speech") };
+        let range = Range { start: 0.0, end: 100.0 };
+        // 打游戏：100 秒里只有 20 秒有人说话，其中 16 秒是主播
+        let game = vec![with(0.0, 10.0, 8.0), with(50.0, 60.0, 8.0)];
+        assert!((streamer_ratio(range, &game) - 0.16).abs() < 1e-9);
+        assert!((streamer_speech_share(range, &game) - 0.8).abs() < 1e-9);
+        // 看番：原片对白占满，主播偶尔插话
+        let anime = vec![with(0.0, 40.0, 4.0), with(40.0, 80.0, 6.0), with(80.0, 100.0, 6.0)];
+        assert!(streamer_speech_share(range, &anime) < 0.2);
     }
 
     #[test]
