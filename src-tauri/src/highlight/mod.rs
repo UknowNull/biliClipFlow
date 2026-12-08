@@ -466,7 +466,7 @@ async fn run_task(ctx: &Arc<ClipContext>, task_id: i64) -> Result<(usize, Vec<St
         if let Err(e) = &cut_result {
             append_log(&ctx.app_log_path, &format!("auto_clip_cut_failed task_id={} err={}", task_id, e));
         }
-        insert_item(&db, task_id, &room_id, seg, &output, &p, &title, &meta, cut_result.is_ok());
+        insert_item(&db, task_id, &room_id, &streamer, seg, &output, &p, &title, &meta, cut_result.is_ok());
         made += cut_result.is_ok() as usize;
         set_stage(&db, task_id, "CUT", 85.0 + 15.0 * (idx + 1) as f64 / total.max(1) as f64);
     }
@@ -1461,6 +1461,17 @@ fn grade_by_rank(picked: &mut [Picked]) {
     }
 }
 
+/// 切片标题统一以「【主播昵称】」开头（与竞品格式一致），评阅页和投稿看到的都是完整标题；
+/// 已经以【主播昵称】开头的不再加（模型自带的【栏目】标注照样补上主播名），没有昵称时原样返回
+fn with_streamer_prefix(title: &str, streamer: &str) -> String {
+    let (title, streamer) = (title.trim(), streamer.trim());
+    let prefix = format!("【{}】", streamer);
+    if streamer.is_empty() || title.starts_with(&prefix) {
+        return title.to_string();
+    }
+    format!("{}{}", prefix, title)
+}
+
 /// 删除同一批录播此前任务产生的切片文件与记录（重跑时替换旧结果）
 fn remove_previous_clips(db: &Db, task_id: i64, room_id: &str, ids_json: &str) {
     let old: Vec<(i64, String)> = db
@@ -1480,12 +1491,12 @@ fn remove_previous_clips(db: &Db, task_id: i64, room_id: &str, ids_json: &str) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn insert_item(db: &Db, task_id: i64, room_id: &str, seg: &LiveRecordSegment, output: &Path, p: &Picked, title: &str, meta: &(String, Vec<String>), ok: bool) {
+fn insert_item(db: &Db, task_id: i64, room_id: &str, streamer: &str, seg: &LiveRecordSegment, output: &Path, p: &Picked, title: &str, meta: &(String, Vec<String>), ok: bool) {
     let j = p.clip.as_ref();
     // 发布文案入库前打违禁词：标题/封面字/推荐理由都是大模型照转写原话生成的，原话里的
     // 辱骂/低俗词会一路带到 B 站投稿审核被打回；证据文本只进库不发布，不打码
     let raw_titles = j.map(|j| j.titles.clone()).unwrap_or_else(|| vec![title.to_string()]);
-    let titles: Vec<String> = raw_titles.iter().map(|t| mask_banned_words(t).0).collect();
+    let titles: Vec<String> = raw_titles.iter().map(|t| with_streamer_prefix(&mask_banned_words(t).0, streamer)).collect();
     let (cover_text, reason) = match j {
         Some(j) => (Some(mask_banned_words(&j.cover_text).0), Some(mask_banned_words(&j.reason).0)),
         None => (None, None),
@@ -1641,6 +1652,14 @@ fn auto_trigger(ctx: &ClipContext) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn title_gets_streamer_prefix_once() {
+        assert_eq!(super::with_streamer_prefix("谁家直播间发全勤奖！", "明前奶绿"), "【明前奶绿】谁家直播间发全勤奖！");
+        assert_eq!(super::with_streamer_prefix("【明前奶绿】已经有了", "明前奶绿"), "【明前奶绿】已经有了");
+        assert_eq!(super::with_streamer_prefix("没有昵称", ""), "没有昵称");
+        assert_eq!(super::with_streamer_prefix("【恐怖游戏】被吓到摔耳机", "明前奶绿"), "【明前奶绿】【恐怖游戏】被吓到摔耳机");
+    }
+
     use super::*;
 
     /// 主播级开关：未设置时跟随全局，设置后以主播为准

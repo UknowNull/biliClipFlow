@@ -2,7 +2,9 @@ import { invokeCommand } from "../../lib/tauri";
 import { renderCoverDataUrl } from "./cover";
 
 // 投稿标题：投稿设置里的标题（如【主播名】）加切片标题，切片标题已带前缀时不重复
-export const joinClipTitle = (prefix, clipTitle) => (prefix && !clipTitle.startsWith(prefix) ? `${prefix}${clipTitle}` : clipTitle);
+// 自动切片的标题入库时已带【主播昵称】前缀；以【…】开头的不再拼投稿设置里的标题前缀，避免重复
+export const joinClipTitle = (prefix, clipTitle) =>
+  prefix && !clipTitle.startsWith(prefix) && !clipTitle.startsWith("【") ? `${prefix}${clipTitle}` : clipTitle;
 
 export const clipFormError = (form, tags) => {
   if (!form.title.trim()) return "请输入投稿标题";
