@@ -2260,6 +2260,9 @@ pub(super) async fn run_submission_upload(context: UploadContext, task_id: Strin
             }
             _ => false,
         };
+        // 远端现有分P数：对账结果的前这么多个就是远端分P，分批提交时首批不能比它短。
+        // 远端失败态以本地覆盖，不保留远端分P，按 0 处理。
+        let mut remote_part_count = 0usize;
         let reconciled = if remote_archive_failed {
             // 直接采用本地顺序与 cid，替换掉远端损坏的分P。
             ReconcileUpdatePartsOutcome {
@@ -2269,6 +2272,7 @@ pub(super) async fn run_submission_upload(context: UploadContext, task_id: Strin
             }
         } else {
             let remote_parts = fetch_remote_archive_parts(&context, &auth, &bvid).await?;
+            remote_part_count = remote_parts.len();
             let local_parts: Vec<(String, bool, UploadedVideoPart)> = fresh_detail
                 .output_segments
                 .iter()
@@ -2314,8 +2318,16 @@ pub(super) async fn run_submission_upload(context: UploadContext, task_id: Strin
         }
         parts = reconciled.parts;
         let expected_cids: Vec<i64> = parts.iter().map(|part| part.cid).collect();
-        let submit_result =
-            submit_video_update_in_batches(&context, &auth, &detail.task, &parts, aid, &csrf).await;
+        let submit_result = submit_video_update_in_batches(
+            &context,
+            &auth,
+            &detail.task,
+            &parts,
+            remote_part_count,
+            aid,
+            &csrf,
+        )
+        .await;
         match submit_result {
             Ok(()) => {
                 if let Err(err) = verify_remote_part_cids(
@@ -3929,10 +3941,11 @@ pub(super) async fn submit_video_update_in_batches(
     auth: &AuthInfo,
     task: &SubmissionTaskRecord,
     parts: &[UploadedVideoPart],
+    remote_part_count: usize,
     aid: i64,
     csrf: &str,
 ) -> Result<(), String> {
-    let batch_end_indexes = submission_batch_end_indexes(parts.len());
+    let batch_end_indexes = submission_update_batch_end_indexes(parts.len(), remote_part_count);
     if batch_end_indexes.len() <= 1 {
         submit_video_edit_with_refresh(context, auth, task, parts, aid, csrf, true).await?;
         return Ok(());

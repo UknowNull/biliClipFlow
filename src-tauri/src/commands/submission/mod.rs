@@ -1914,6 +1914,10 @@ mod tests {
         assert_eq!(submission_batch_end_indexes(95), vec![50, 95]);
         assert_eq!(submission_batch_end_indexes(115), vec![50, 100, 115]);
         assert_eq!(submission_batch_end_indexes(200), vec![50, 100, 150, 200]);
+        // 追加分P：首批覆盖远端已有分P，提交过程中稿件分P数只增不减
+        assert_eq!(submission_update_batch_end_indexes(120, 108), vec![120]);
+        assert_eq!(submission_update_batch_end_indexes(120, 50), vec![100, 120]);
+        assert_eq!(submission_update_batch_end_indexes(200, 20), vec![70, 120, 170, 200]);
     }
 
     #[test]

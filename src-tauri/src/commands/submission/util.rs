@@ -1076,8 +1076,18 @@ pub(super) async fn ensure_sources_ready(
 }
 
 pub(super) fn submission_batch_end_indexes(total_parts: usize) -> Vec<usize> {
+    submission_update_batch_end_indexes(total_parts, 0)
+}
+
+/// 追加分P的分批截止位置。编辑接口按整份列表替换稿件分P，
+/// 首批若短于远端已有分P数，会先把稿件缩短，后续批次一旦失败稿件就停在缩短后的状态。
+/// 因此首批至少覆盖远端已有的 `remote_parts` 个分P，之后每批最多新增 `SUBMISSION_BATCH_PARTS` 个。
+pub(super) fn submission_update_batch_end_indexes(
+    total_parts: usize,
+    remote_parts: usize,
+) -> Vec<usize> {
     let mut indexes = Vec::new();
-    let mut end_index = std::cmp::min(SUBMISSION_BATCH_PARTS, total_parts);
+    let mut end_index = std::cmp::min(remote_parts + SUBMISSION_BATCH_PARTS, total_parts);
     while end_index > 0 {
         indexes.push(end_index);
         if end_index >= total_parts {
