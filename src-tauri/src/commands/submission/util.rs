@@ -25,7 +25,21 @@ pub(super) fn prepare_integrated_source_downloads(
     workflow_instance_id: &str,
     source_paths: &[String],
 ) -> Result<Vec<i64>, String> {
-    let missing_sources = collect_missing_source_paths(source_paths);
+    let mut missing_sources = collect_missing_source_paths(source_paths);
+    // 文件存在但只下载了一部分的源视频，同样视为“未就绪”：
+    // 必须补全后才能剪辑，否则会切出损坏码流导致B站转码失败。
+    for partial in collect_partial_source_paths(context, task_id, source_paths) {
+        if !missing_sources.contains(&partial) {
+            append_log(
+                &context.app_log_path,
+                &format!(
+                    "submission_source_partial_download task_id={} path={}",
+                    task_id, partial
+                ),
+            );
+            missing_sources.push(partial);
+        }
+    }
     if missing_sources.is_empty() {
         return Ok(Vec::new());
     }
@@ -1062,8 +1076,18 @@ pub(super) async fn ensure_sources_ready(
 }
 
 pub(super) fn submission_batch_end_indexes(total_parts: usize) -> Vec<usize> {
+    submission_update_batch_end_indexes(total_parts, 0)
+}
+
+/// 追加分P的分批截止位置。编辑接口按整份列表替换稿件分P，
+/// 首批若短于远端已有分P数，会先把稿件缩短，后续批次一旦失败稿件就停在缩短后的状态。
+/// 因此首批至少覆盖远端已有的 `remote_parts` 个分P，之后每批最多新增 `SUBMISSION_BATCH_PARTS` 个。
+pub(super) fn submission_update_batch_end_indexes(
+    total_parts: usize,
+    remote_parts: usize,
+) -> Vec<usize> {
     let mut indexes = Vec::new();
-    let mut end_index = std::cmp::min(SUBMISSION_BATCH_PARTS, total_parts);
+    let mut end_index = std::cmp::min(remote_parts + SUBMISSION_BATCH_PARTS, total_parts);
     while end_index > 0 {
         indexes.push(end_index);
         if end_index >= total_parts {

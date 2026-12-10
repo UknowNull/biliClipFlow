@@ -193,7 +193,8 @@ const buildSubmittedVideoPart = (part, localSource) => {
   const isLocal = Boolean(localSource);
   return {
     sourceType: source.sourceType || (isLocal ? "LOCAL" : part.sourceType || "BILIBILI"),
-    remotePath: source.remotePath || part.remotePath || null,
+    // 本地 / 网盘来源调用时 part 为 null（见 buildOrderedSubmissionVideoParts）
+    remotePath: source.remotePath || part?.remotePath || null,
     originalTitle: isLocal
       ? source.title || getFileTitle(source.sourceFilePath)
       : part.title,

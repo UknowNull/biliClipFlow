@@ -22,7 +22,7 @@ pub(super) fn load_integrated_download_records(
             let mut stmt = conn.prepare(
                 "SELECT vd.id, vd.download_url, vd.bvid, vd.aid, vd.title, vd.part_title, \
                 vd.part_count, vd.current_part, vd.local_path, vd.resolution, vd.codec, \
-                vd.format, vd.cid, vd.content, vd.source_type \
+                vd.format, vd.cid, vd.content, vd.source_type, vd.progress_total, vd.status \
          FROM task_relations tr \
          JOIN video_download vd ON tr.download_task_id = vd.id \
          WHERE tr.submission_task_id = ?1 AND tr.relation_type = 'INTEGRATED'",
@@ -46,6 +46,8 @@ pub(super) fn load_integrated_download_records(
                     source_type: row
                         .get::<_, Option<String>>(14)?
                         .unwrap_or_else(|| "BILIBILI".to_string()),
+                    progress_total: row.get::<_, Option<i64>>(15)?.unwrap_or(0),
+                    status: row.get::<_, Option<i64>>(16)?.unwrap_or(0),
                 })
             })?;
             Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -435,7 +437,7 @@ pub(super) fn load_task_detail(
                 upload_progress, upload_uploaded_bytes, upload_total_bytes, upload_cid, upload_file_name, \
                 upload_session_id, upload_biz_id, upload_endpoint, upload_auth, upload_uri, upload_chunk_size, \
                 upload_last_part_index, create_time, update_time \
-         FROM merged_video WHERE task_id = ?1 ORDER BY CASE WHEN COALESCE(sort_order, 0) > 0 THEN 0 ELSE 1 END ASC, COALESCE(sort_order, 0) ASC, create_time DESC, id DESC",
+         FROM merged_video WHERE task_id = ?1 ORDER BY CASE WHEN COALESCE(sort_order, 0) > 0 THEN 0 ELSE 1 END ASC, COALESCE(sort_order, 0) ASC, create_time ASC, id ASC",
       )?;
       let merged_videos = merged_stmt
         .query_map([task_id], |row| {

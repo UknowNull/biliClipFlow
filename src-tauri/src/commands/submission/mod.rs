@@ -897,6 +897,10 @@ struct IntegratedDownloadRecord {
     cid: Option<i64>,
     content: Option<String>,
     source_type: String,
+    /// 下载记录里登记的完整文件大小；0 表示未知。
+    progress_total: i64,
+    /// 下载状态：0 待下载 / 1 下载中 / 2 完成 / 3 失败 / 4 暂停 / 5 暂存。
+    status: i64,
 }
 
 #[derive(Clone)]
@@ -962,6 +966,48 @@ const PREUPLOAD_MIN_INTERVAL_MS: u64 = 1000;
 static PREUPLOAD_THROTTLE: OnceLock<AsyncMutex<HashMap<i64, Instant>>> = OnceLock::new();
 static TASK_UPLOAD_RATE_LIMITS: OnceLock<AsyncMutex<HashMap<String, TaskUploadRateLimitState>>> =
     OnceLock::new();
+
+/// 正在执行工作流的任务集合：同一任务同一时刻只允许一份工作流。
+/// 恢复入口和队列入口都会 spawn 工作流，没有互斥时两路并发启动，
+/// 剪辑/合并/分段全部跑双份，产生重复分P（实测 25 组 × 2 = 50 条）。
+static WORKFLOW_RUNNING_TASKS: OnceLock<AsyncMutex<HashSet<String>>> = OnceLock::new();
+
+/// 获取某个任务的「工作流执行权」。已在跑则返回 Err（含对方说明）。
+pub(super) async fn acquire_workflow_slot(task_id: &str) -> Result<WorkflowSlot, String> {
+    let set = WORKFLOW_RUNNING_TASKS
+        .get_or_init(|| AsyncMutex::new(HashSet::new()));
+    let mut guard = set.lock().await;
+    if guard.contains(task_id) {
+        return Err("该任务的工作流已在执行中，跳过本次重复启动".to_string());
+    }
+    guard.insert(task_id.to_string());
+    Ok(WorkflowSlot { task_id: task_id.to_string() })
+}
+
+/// 工作流执行权：Drop 时自动释放，防止异常路径忘记归还。
+pub(super) struct WorkflowSlot {
+    task_id: String,
+}
+
+impl Drop for WorkflowSlot {
+    fn drop(&mut self) {
+        let set = WORKFLOW_RUNNING_TASKS
+            .get_or_init(|| AsyncMutex::new(HashSet::new()));
+        // Drop 是同步的，用 try_lock 失败就由下一个 acquire 清理兜底：
+        // 若拿不到锁说明另一线程正持有（极少见），放一条延迟清理任务。
+        if let Ok(mut guard) = set.try_lock() {
+            guard.remove(&self.task_id);
+        } else {
+            let task_id = self.task_id.clone();
+            tauri::async_runtime::spawn(async move {
+                let set = WORKFLOW_RUNNING_TASKS
+                    .get_or_init(|| AsyncMutex::new(HashSet::new()));
+                let mut guard = set.lock().await;
+                guard.remove(&task_id);
+            });
+        }
+    }
+}
 
 struct UploadRateLimiter {
     consecutive_406: u32,
@@ -1051,7 +1097,14 @@ impl RemoteTrackedTask {
                     && !self.bvid.trim().is_empty()
                     && matches!(
                         self.remote_state,
-                        None | Some(-1) | Some(-30) | Some(-60) | Some(-2) | Some(-4)
+                        None | Some(-1)
+                            | Some(-30)
+                            | Some(-60)
+                            | Some(-2)
+                            | Some(-4)
+                            // -16 转码失败：媒体损坏的稿件曾被误记为完成，
+                            // 必须让 refresh 持续复查并把任务纠正为失败。
+                            | Some(REMOTE_STATE_TRANSCODE_FAILED)
                     )))
     }
 
@@ -1676,6 +1729,175 @@ mod tests {
     }
 
     #[test]
+    fn update_reconcile_keeps_remote_cids_and_appends_new_parts() {
+        // 场景：B站网页把 P2 换成了新文件（远端 cid=22），本地仍记着旧 cid=2；
+        // 本次在项目里新增一个分P（本地 cid=33）。
+        let remote_parts = vec![
+            UploadedVideoPart {
+                filename: "remote-1".to_string(),
+                cid: 11,
+                title: "P1".to_string(),
+            },
+            UploadedVideoPart {
+                filename: "remote-2-new".to_string(),
+                cid: 22,
+                title: "P2".to_string(),
+            },
+        ];
+        let local_parts = vec![
+            (
+                "seg-1".to_string(),
+                false,
+                UploadedVideoPart {
+                    filename: "remote-1".to_string(),
+                    cid: 11,
+                    title: "P1".to_string(),
+                },
+            ),
+            (
+                "seg-2".to_string(),
+                false,
+                UploadedVideoPart {
+                    filename: "old-2".to_string(),
+                    cid: 2,
+                    title: "P2".to_string(),
+                },
+            ),
+            (
+                "seg-3".to_string(),
+                true,
+                UploadedVideoPart {
+                    filename: "new-3".to_string(),
+                    cid: 33,
+                    title: "P3".to_string(),
+                },
+            ),
+        ];
+        let outcome = reconcile_update_parts_with_remote(&remote_parts, &local_parts)
+            .expect("reconcile should succeed");
+
+        let cids: Vec<i64> = outcome.parts.iter().map(|part| part.cid).collect();
+        assert_eq!(cids, vec![11, 22, 33], "远端 cid 必须保留，新分P追加在末尾");
+        assert_eq!(
+            outcome.parts[1].filename, "remote-2-new",
+            "网页替换过的分P不能被本地旧文件名覆盖"
+        );
+        assert!(
+            outcome.identity_updates.is_empty(),
+            "按位置兜底匹配到的分P不能把远端 cid 回写到本地旧记录"
+        );
+    }
+
+    #[test]
+    fn update_reconcile_keeps_remote_part_unknown_to_local() {
+        // 网页上手工新增的分P（本地没有）必须原样保留，否则更新会把它删掉。
+        let remote_parts = vec![
+            UploadedVideoPart {
+                filename: "remote-1".to_string(),
+                cid: 11,
+                title: "P1".to_string(),
+            },
+            UploadedVideoPart {
+                filename: "remote-web-added".to_string(),
+                cid: 99,
+                title: "网页新增".to_string(),
+            },
+        ];
+        let local_parts = vec![(
+            "seg-1".to_string(),
+            true,
+            UploadedVideoPart {
+                filename: "new-2".to_string(),
+                cid: 22,
+                title: "P2".to_string(),
+            },
+        )];
+        let outcome = reconcile_update_parts_with_remote(&remote_parts, &local_parts)
+            .expect("reconcile should succeed");
+
+        let cids: Vec<i64> = outcome.parts.iter().map(|part| part.cid).collect();
+        assert_eq!(
+            cids,
+            vec![11, 99, 22],
+            "网页新增的分P必须保留，本地新分P追加在末尾"
+        );
+        assert_eq!(outcome.parts[1].title, "网页新增");
+        assert_eq!(outcome.parts[2].cid, 22);
+    }
+
+    #[test]
+    fn partial_download_file_detection_matches_incomplete_size() {
+        let dir = std::env::temp_dir().join(format!("bcf_partial_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("sample.flv");
+        // 本次故障的真实比例：DB 记录 4.48GB，磁盘只有约 178MB。
+        std::fs::write(&path, vec![0u8; 1024]).expect("write sample");
+
+        assert!(
+            is_partial_download_file(&path, 4_477_869_772),
+            "半截文件必须判为未就绪"
+        );
+        // 文件达到记录大小时不判半截。
+        assert!(!is_partial_download_file(&path, 1024));
+        // 总大小未知（<=0）时不做限制，避免误杀。
+        assert!(!is_partial_download_file(&path, 0));
+        // 容差内：DASH 音轨重编码后产物可能略小于 content-length 之和，
+        // expected 比实际大 20 字节（在 4MB 容差内）→ 应放行。
+        // 注意 expected 必须大于实际，否则会走"已满"早退分支测不到容差逻辑。
+        assert!(
+            !is_partial_download_file(&path, 1024 + 20),
+            "容差内的轻微偏小不应判为半截"
+        );
+        // 容差外：expected 比实际大 8MB（超过 4MB 下限容差）→ 必须判半截。
+        assert!(
+            is_partial_download_file(&path, 1024 + 8 * 1024 * 1024),
+            "超出容差的缺失必须判为半截"
+        );
+        // 不存在的文件由 missing 逻辑处理，这里不应判半截。
+        assert!(!is_partial_download_file(&dir.join("nope.flv"), 1000));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_archive_transient_state_is_not_failure() {
+        // 刚提交的稿件处于过渡态：绝不能判失败，否则每次投稿都会被误杀。
+        assert!(!is_remote_archive_state_failed(-30)); // 创建已提交
+        assert!(!is_remote_archive_state_failed(-9)); // 等待转码
+        assert!(!is_remote_archive_state_failed(-1)); // 待审
+        assert!(!is_remote_archive_state_failed(-15)); // 分发中
+        assert!(!is_remote_archive_state_failed(-40)); // 定时发布
+        assert!(!is_remote_archive_state_failed(0)); // 开放浏览
+        assert!(!is_remote_archive_state_failed(1)); // 橙色通过
+    }
+
+    #[test]
+    fn remote_archive_negative_state_is_failure() {
+        // 确定不会自己恢复的真失败态必须判失败。
+        assert!(is_remote_archive_state_failed(-16)); // 转码失败
+        assert!(is_remote_archive_state_failed(-12)); // 转储失败
+        assert!(is_remote_archive_state_failed(-11)); // 视频源待修
+        assert!(is_remote_archive_state_failed(-2)); // 被打回
+        assert!(is_remote_archive_state_failed(-3)); // 网警锁定
+        assert!(is_remote_archive_state_failed(-4)); // 被锁定
+        assert!(is_remote_archive_state_failed(-5)); // 管理员锁定
+        assert!(is_remote_archive_state_failed(-14)); // 临时回收站
+        assert!(is_remote_archive_state_failed(-100)); // 用户删除
+    }
+
+    #[test]
+    fn archive_failed_error_advice_matches_state() {
+        // 转码类失败才提示检查源视频；被锁定/删除类应引导去创作中心。
+        assert!(build_archive_failed_error(-16, "转码失败").contains("源视频"));
+        assert!(build_archive_failed_error(-11, "视频源待修").contains("源视频"));
+        assert!(!build_archive_failed_error(-100, "用户删除").contains("源视频"));
+        assert!(build_archive_failed_error(-100, "用户删除").contains("创作中心"));
+        // 文案不得出现重复的 state 前缀。
+        let msg = build_archive_failed_error(-3, "");
+        assert_eq!(msg.matches("state=").count(), 1, "文案: {msg}");
+    }
+
+    #[test]
     fn rate_limit_detection_includes_submission_code_minus_702() {
         assert!(is_rate_limit_error("请求频率过高，请稍后再试 (code: -702)"));
         assert!(is_rate_limit_error("request was banned (code: -412)"));
@@ -1692,6 +1914,10 @@ mod tests {
         assert_eq!(submission_batch_end_indexes(95), vec![50, 95]);
         assert_eq!(submission_batch_end_indexes(115), vec![50, 100, 115]);
         assert_eq!(submission_batch_end_indexes(200), vec![50, 100, 150, 200]);
+        // 追加分P：首批覆盖远端已有分P，提交过程中稿件分P数只增不减
+        assert_eq!(submission_update_batch_end_indexes(120, 108), vec![120]);
+        assert_eq!(submission_update_batch_end_indexes(120, 50), vec![100, 120]);
+        assert_eq!(submission_update_batch_end_indexes(200, 20), vec![70, 120, 170, 200]);
     }
 
     #[test]

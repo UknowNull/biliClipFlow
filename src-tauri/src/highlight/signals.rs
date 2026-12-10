@@ -425,9 +425,110 @@ pub fn danmaku_lines(events: &[DanmakuEvent], per_min: &[usize], start: f64, end
     lines.join("\n")
 }
 
+/// 弹幕关键词的统计窗口：1 分钟碎词太多，2 分钟能把同一件事的名字聚起来
+const TERM_WINDOW_SECS: f64 = 120.0;
+const TERMS_PER_WINDOW: usize = 6;
+/// 每个窗口参与打分的候选词上限（按提到人数取前若干）
+const MAX_TERM_CANDIDATES: usize = 400;
+
+/// 弹幕里连续的汉字/字母数字片段，转小写；纯字母数字的整段算一个词，其余取 2~6 字的子串
+fn danmaku_grams(text: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let lower = text.to_lowercase();
+    let runs = lower.split(|c: char| !(c.is_ascii_alphanumeric() || ('\u{4e00}'..='\u{9fff}').contains(&c)));
+    for run in runs.filter(|r| !r.is_empty()) {
+        let chars: Vec<char> = run.chars().collect();
+        if chars.iter().all(|c| c.is_ascii_alphanumeric()) {
+            if chars.len() >= 3 && !chars.iter().all(|c| c.is_ascii_digit()) {
+                out.insert(run.to_string());
+            }
+            continue;
+        }
+        for n in 2..=6 {
+            for w in chars.windows(n) {
+                // 「哈哈」「啊啊啊」这类同字重复不是词
+                if w.iter().any(|c| *c != w[0]) {
+                    out.insert(w.iter().collect());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 每 2 分钟观众集中提到、整场其他时候少见的词：人名、作品名、游戏名、梗多在其中，
+/// 写法通常比语音转写准（转写“瑞丽丝”，弹幕打“莉莉丝”）。
+/// 得分 = 本窗口提到的人数 × ln(窗口总数 / 出现过的窗口数)；被更长的词基本覆盖的子串去掉。
+pub fn window_terms(events: &[DanmakuEvent]) -> Vec<Vec<String>> {
+    let mut windows: Vec<HashMap<String, HashSet<&str>>> = Vec::new();
+    for e in events.iter().filter(|e| e.t >= 0.0 && matches!(e.kind, DanmakuKind::Chat | DanmakuKind::SuperChat)) {
+        let w = (e.t / TERM_WINDOW_SECS) as usize;
+        if windows.len() <= w {
+            windows.resize_with(w + 1, HashMap::new);
+        }
+        for g in danmaku_grams(&e.text) {
+            windows[w].entry(g).or_default().insert(e.user.as_str());
+        }
+    }
+    let mut df: HashMap<&str, usize> = HashMap::new();
+    for w in &windows {
+        for g in w.keys() {
+            *df.entry(g.as_str()).or_default() += 1;
+        }
+    }
+    let total = windows.len().max(1) as f64;
+    windows
+        .iter()
+        .map(|w| {
+            // 弹幕密集时一个窗口的候选子串可达上万，下面的子串去重是两两比较：只留提到人数最多的一批
+            let mut cand: Vec<(&str, usize)> = w.iter().filter(|(_, u)| u.len() >= 2).map(|(g, u)| (g.as_str(), u.len())).collect();
+            cand.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+            cand.truncate(MAX_TERM_CANDIDATES);
+            let mut keep: Vec<(&str, f64)> = cand
+                .iter()
+                .filter(|(g, n)| !cand.iter().any(|(h, m)| h != g && h.contains(g) && (*m as f64) >= 0.7 * *n as f64))
+                .map(|(g, n)| (*g, *n as f64 * (total / df[g] as f64).ln()))
+                .filter(|(_, score)| *score > 0.0)
+                .collect();
+            keep.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+            keep.into_iter().take(TERMS_PER_WINDOW).map(|(g, _)| g.to_string()).collect()
+        })
+        .collect()
+}
+
+/// 与区间重叠的各窗口关键词，每窗口一行
+pub fn terms_lines(terms: &[Vec<String>], start: f64, end: f64) -> String {
+    terms
+        .iter()
+        .enumerate()
+        .filter(|(i, t)| !t.is_empty() && (*i as f64 + 1.0) * TERM_WINDOW_SECS > start && (*i as f64) * TERM_WINDOW_SECS < end)
+        .map(|(i, t)| format!("[{:.0}-{:.0}s] {}", i as f64 * TERM_WINDOW_SECS, (i as f64 + 1.0) * TERM_WINDOW_SECS, t.join("、")))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_terms_pick_names_concentrated_in_window() {
+        let mut events = Vec::new();
+        // 整场每个窗口都有人刷「无语」「来了」
+        for w in 0..20 {
+            for u in 0..5 {
+                events.push(chat(w as f64 * 120.0 + u as f64, &format!("u{}", u), if u % 2 == 0 { "无语" } else { "来了来了" }));
+            }
+        }
+        // 第 3 个窗口集中提到一个名字
+        for (u, text) in ["瓶子君结婚了？", "恭喜瓶子君", "瓶子君真的假的", "我喜欢瓶子君"].iter().enumerate() {
+            events.push(chat(370.0 + u as f64, &format!("fan{}", u), text));
+        }
+        let terms = window_terms(&events);
+        assert!(terms[3].iter().any(|t| t == "瓶子君"), "{:?}", terms[3]);
+        assert!(!terms[3].iter().any(|t| t == "无语" || t == "来了"), "{:?}", terms[3]);
+        assert!(terms_lines(&terms, 300.0, 400.0).contains("[360-480s]"));
+    }
 
     fn chat(t: f64, user: &str, text: &str) -> DanmakuEvent {
         DanmakuEvent { t, user: user.to_string(), name: String::new(), text: text.to_string(), money: 0.0, kind: DanmakuKind::Chat }

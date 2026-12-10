@@ -176,6 +176,10 @@ pub(super) async fn run_submission_workflow(
     context: SubmissionContext,
     task_id: String,
 ) -> Result<(), String> {
+    // 同一任务同一时刻只跑一份工作流：恢复入口和队列入口都可能 spawn，
+    // 没有互斥时两路并发，剪辑/合并/分段全部双份，产生重复分P。
+    // 拿不到执行权说明已有另一份在跑，直接放弃（由在跑的那份完成）。
+    let _slot = acquire_workflow_slot(&task_id).await?;
     let (workflow_instance_id, workflow_type, workflow_config) =
         load_latest_workflow_runtime(&context, &task_id)?
             .ok_or_else(|| "Workflow instance not found".to_string())?;
@@ -353,16 +357,19 @@ pub(super) async fn run_submission_workflow(
                         decision.use_copy
                     }
                     Err(err) => {
+                        // 与单组分支保持一致：源校验失败必须中止。
+                        // 注意 Err 只代表源文件不存在（时长截断走的是 Ok(use_copy=false)），
+                        // 这种情况转码同样会失败，继续跑没有意义。
                         append_log(
                             &context.app_log_path,
                             &format!(
-                                "submission_clip_copy_check_err task_id={} group={} err={}",
+                                "submission_clip_copy_check_fail task_id={} group={} err={}",
                                 task_id,
                                 index + 1,
                                 err
                             ),
                         );
-                        false
+                        return Err(err);
                     }
                 };
                 match tauri::async_runtime::spawn_blocking(move || {
@@ -711,17 +718,22 @@ pub(super) async fn run_submission_workflow(
         let copy_decision = match decide_clip_copy(&sources) {
             Ok(decision) => decision,
             Err(err) => {
+                // 源文件校验失败必须中止。Err 只代表源文件不存在
+                //（时长截断走的是 Ok(use_copy=false)），这种情况下转码同样会失败。
                 append_log(
                     &context.app_log_path,
                     &format!(
-                        "submission_clip_copy_check_err task_id={} err={}",
+                        "submission_clip_copy_check_fail task_id={} err={}",
                         task_id, err
                     ),
                 );
-                crate::processing::ClipCopyDecision {
-                    use_copy: true,
-                    reason: Some(format!("forced_copy_fallback err={}", err)),
-                }
+                update_submission_status_with_reason(
+                    &context,
+                    &task_id,
+                    "FAILED",
+                    Some(&err),
+                )?;
+                return Err(err);
             }
         };
         if let Some(reason) = copy_decision.reason.as_deref() {
@@ -1215,6 +1227,17 @@ async fn burn_clip_subtitles(context: &SubmissionContext, task_id: &str, config:
 
 pub(super) async fn run_submission_workflow_guarded(context: SubmissionContext, task_id: String) {
     if let Err(err) = run_submission_workflow(context.clone(), task_id.clone()).await {
+        // 已有另一份工作流在跑：这不是失败，静默退出让在跑的那份继续。
+        if err.contains("已在执行中") {
+            append_log(
+                &context.app_log_path,
+                &format!(
+                    "submission_workflow_skip_duplicate task_id={} reason=already_running",
+                    task_id
+                ),
+            );
+            return;
+        }
         if err == "Workflow cancelled" {
             if let Err(cleanup_err) = terminate_submission_ffmpeg_processes_async(&context, &task_id).await {
                 append_log(
@@ -1536,6 +1559,27 @@ pub(super) fn update_workflow_status(
       Ok(())
     })
     .map_err(|err| err.to_string())
+}
+
+#[cfg(test)]
+mod workflow_slot_tests {
+    use super::*;
+
+    /// 同一任务第二次获取执行权必须失败；释放后可再次获取。
+    /// 对应 bug：恢复入口和队列入口并发 spawn 两份工作流，
+    /// 剪辑/合并/分段全部双份，产生重复分P。
+    #[tokio::test]
+    async fn workflow_slot_is_exclusive_per_task() {
+        let first = acquire_workflow_slot("task-a").await;
+        assert!(first.is_ok(), "首次获取应成功");
+        let second = acquire_workflow_slot("task-a").await;
+        assert!(second.is_err(), "同一任务重复获取必须失败");
+        // 其他任务不受影响
+        assert!(acquire_workflow_slot("task-b").await.is_ok());
+        // 释放（drop）后可重新获取
+        drop(first);
+        assert!(acquire_workflow_slot("task-a").await.is_ok(), "释放后应可重新获取");
+    }
 }
 
 #[cfg(test)]

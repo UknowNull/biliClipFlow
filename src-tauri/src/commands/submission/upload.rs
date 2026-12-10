@@ -926,6 +926,541 @@ pub(super) fn should_use_output_segments_upload(
         || (is_non_segmented_task(&detail.task) && !detail.output_segments.is_empty())
 }
 
+/// 读取远端稿件当前的分P列表（cid/文件名/标题，按远端顺序）。
+/// 更新投稿必须以此为准：B站编辑接口 `/x/vu/web/edit` 的 `videos` 是整份分P全量替换，
+/// 若只用本地库里上次提交的 cid/文件名，会把用户在B站网页上替换过的分P覆盖回旧视频。
+pub(super) async fn fetch_remote_archive_parts(
+    context: &UploadContext,
+    auth: &AuthInfo,
+    bvid: &str,
+) -> Result<Vec<UploadedVideoPart>, String> {
+    let bvid = bvid.trim();
+    if bvid.is_empty() {
+        return Err("当前任务缺少BVID，无法读取远端分P".to_string());
+    }
+    let params = vec![("bvid".to_string(), bvid.to_string())];
+    let data = context
+        .bilibili
+        .get_json(
+            "https://member.bilibili.com/x/vupre/web/archive/view",
+            &params,
+            Some(auth),
+            false,
+        )
+        .await?;
+    let archive_bvid = data
+        .get("archive")
+        .and_then(|value| json_string_compatible(value.get("bvid")))
+        .unwrap_or_default();
+    if !archive_bvid.is_empty() && archive_bvid != bvid {
+        return Err(format!(
+            "远端稿件BVID不一致（期望={}，实际={}）",
+            bvid, archive_bvid
+        ));
+    }
+    let mut parts = Vec::new();
+    if let Some(list) = data
+        .get("videos")
+        .and_then(|value| value.as_array())
+        .or_else(|| data.get("pages").and_then(|value| value.as_array()))
+    {
+        for (index, page) in list.iter().enumerate() {
+            let cid = json_i64_compatible(page.get("cid")).unwrap_or(0);
+            if cid <= 0 {
+                continue;
+            }
+            let filename = json_string_compatible(page.get("filename"))
+                .map(|value| value.trim().to_string())
+                .unwrap_or_default();
+            let title = json_string_compatible(page.get("title"))
+                .or_else(|| json_string_compatible(page.get("part")))
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| format!("P{}", index + 1));
+            parts.push(UploadedVideoPart {
+                filename,
+                cid,
+                title,
+            });
+        }
+    }
+    append_log(
+        &context.app_log_path,
+        &format!(
+            "submission_update_remote_parts bvid={} parts={} cids={}",
+            bvid,
+            parts.len(),
+            parts
+                .iter()
+                .map(|part| part.cid.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+    );
+    Ok(parts)
+}
+
+/// 更新投稿的分P对账结果。
+pub(super) struct ReconcileUpdatePartsOutcome {
+    pub(super) parts: Vec<UploadedVideoPart>,
+    /// 已按远端纠正的本地分P标识：(segment_id, cid, filename)。
+    pub(super) identity_updates: Vec<(String, i64, String)>,
+    /// 本地独有、被追加到末尾的分P标题（仅记录，便于排查）。
+    pub(super) appended_local_titles: Vec<String>,
+}
+
+/// 把本地分P与远端分P对账，生成最终提交给B站的 `videos` 列表。
+///
+/// B站编辑接口 `/x/vu/web/edit` 的 `videos` 是整份分P全量替换，所以这里以远端为唯一基准：
+/// 1. 提交列表 = 远端现有分P（顺序、cid、文件名全部取自远端） + 本地独有分P；
+/// 2. 本地“上次已提交”的分P先按 cid 对位，数量一致时再按位置对位
+///    （对应“在B站网页上给某个分P换了新文件”，该分P cid 变了但位置不变）；
+///    对位后本地只贡献兜底标题，cid/文件名一律使用远端值，绝不回写旧标识；
+/// 3. 本地独有分P（远端没有）一律追加在末尾，只新增不覆盖，不会顶掉远端任何分P；
+/// 4. 读不到远端分P直接报错中止，避免远端状态未知时盲写全量列表。
+pub(super) fn reconcile_update_parts_with_remote(
+    remote_parts: &[UploadedVideoPart],
+    local_parts: &[(String, bool, UploadedVideoPart)],
+) -> Result<ReconcileUpdatePartsOutcome, String> {
+    if remote_parts.is_empty() {
+        return Err("未读取到远端分P，已中止更新以避免覆盖B站已有分P".to_string());
+    }
+
+    let pre_local: Vec<usize> = local_parts
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, is_new, _))| !*is_new)
+        .map(|(index, _)| index)
+        .collect();
+    let mut local_match: Vec<Option<usize>> = vec![None; local_parts.len()];
+    let mut remote_match: Vec<Option<usize>> = vec![None; remote_parts.len()];
+
+    // pass1: cid 完全相同
+    for &local_index in &pre_local {
+        let cid = local_parts[local_index].2.cid;
+        if let Some(remote_index) = remote_parts
+            .iter()
+            .position(|part| part.cid == cid)
+            .filter(|index| remote_match[*index].is_none())
+        {
+            local_match[local_index] = Some(remote_index);
+            remote_match[remote_index] = Some(local_index);
+        }
+    }
+
+    // pass2: 剩余未对位的按位置顺序兜底（网页替换过视频的分P cid 会变，但位置通常不变）。
+    // 只影响“本地分P与远端分P的对应关系”，最终 cid/文件名始终取远端，不会覆盖数据。
+    let unmatched_local: Vec<usize> = pre_local
+        .iter()
+        .copied()
+        .filter(|index| local_match[*index].is_none())
+        .collect();
+    let unmatched_remote: Vec<usize> = (0..remote_parts.len())
+        .filter(|index| remote_match[*index].is_none())
+        .collect();
+    for (local_index, remote_index) in unmatched_local.into_iter().zip(unmatched_remote) {
+        local_match[local_index] = Some(remote_index);
+        remote_match[remote_index] = Some(local_index);
+    }
+
+    let mut parts: Vec<UploadedVideoPart> = Vec::with_capacity(remote_parts.len() + local_parts.len());
+    let mut identity_updates: Vec<(String, i64, String)> = Vec::new();
+    for (remote_index, remote_part) in remote_parts.iter().enumerate() {
+        let matched = remote_match[remote_index].map(|local_index| {
+            (
+                local_parts[local_index].0.clone(),
+                local_parts[local_index].2.clone(),
+            )
+        });
+        let mut filename = remote_part.filename.trim().to_string();
+        let mut title = remote_part.title.trim().to_string();
+        if let Some((_, local_part)) = matched.as_ref() {
+            // 仅在 cid 相同（同一上传单元）时才用本地文件名兜底，
+            // 否则会把旧文件的 filename 配到远端新 cid 上。
+            if filename.is_empty() && local_part.cid == remote_part.cid {
+                filename = local_part.filename.trim().to_string();
+            }
+            if title.is_empty() {
+                title = local_part.title.trim().to_string();
+            }
+        }
+        if filename.is_empty() {
+            return Err(format!(
+                "远端第{}个分P缺少文件名，已中止更新以避免覆盖B站已有分P",
+                remote_index + 1
+            ));
+        }
+        if title.is_empty() {
+            title = format!("P{}", remote_index + 1);
+        }
+        if let Some((segment_id, local_part)) = matched {
+            // 只回写“同一个上传单元（cid 相同）”的文件名修正。
+            // 按位置兜底匹配到的分P其 cid 已变，属于B站侧另一个文件，
+            // 不能把远端 cid 写到本地这条记录上，否则后续重传会反过来覆盖远端。
+            if local_part.cid == remote_part.cid && local_part.filename.trim() != filename {
+                identity_updates.push((segment_id, remote_part.cid, filename.clone()));
+            }
+        }
+        parts.push(UploadedVideoPart {
+            filename,
+            cid: remote_part.cid,
+            title,
+        });
+    }
+
+    // 本地独有分P（远端没有同 cid）：一律追加在末尾，只新增不覆盖。
+    let remote_cids: HashSet<i64> = remote_parts.iter().map(|part| part.cid).collect();
+    let mut appended_local_titles: Vec<String> = Vec::new();
+    for &local_index in &pre_local {
+        if local_match[local_index].is_some() {
+            continue;
+        }
+        let part = &local_parts[local_index].2;
+        if remote_cids.contains(&part.cid) {
+            continue;
+        }
+        if part.filename.trim().is_empty() {
+            return Err("存在本地分P缺少上传文件名，请重新上传".to_string());
+        }
+        appended_local_titles.push(part.title.clone());
+        parts.push(part.clone());
+    }
+
+    // 本次新上传的分P追加在末尾
+    for (_, is_new, part) in local_parts {
+        if !*is_new {
+            continue;
+        }
+        // 同一 cid 已在提交列表中（重试场景）：不重复提交。
+        if remote_cids.contains(&part.cid) {
+            continue;
+        }
+        if part.filename.trim().is_empty() {
+            return Err("存在本地分P缺少上传文件名，请重新上传".to_string());
+        }
+        parts.push(part.clone());
+    }
+
+    // 兜底去重：同一 cid 只提交一次（重复 cid 会被B站判为重复分P）。
+    let mut seen_cids: HashSet<i64> = HashSet::new();
+    parts.retain(|part| seen_cids.insert(part.cid));
+
+    Ok(ReconcileUpdatePartsOutcome {
+        parts,
+        identity_updates,
+        appended_local_titles,
+    })
+}
+
+/// 把对账得到的远端 cid/文件名回写本地分P，保持本地与远端一致。
+pub(super) fn sync_segment_upload_identity(
+    context: &SubmissionContext,
+    updates: &[(String, i64, String)],
+) -> Result<(), String> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+    context
+        .db
+        .with_conn(|conn| {
+            for (segment_id, cid, filename) in updates {
+                conn.execute(
+                    "UPDATE task_output_segment SET cid = ?1, file_name = ?2, upload_status = 'SUCCESS' WHERE segment_id = ?3",
+                    (cid, filename, segment_id),
+                )?;
+            }
+            Ok(())
+        })
+        .map_err(|err| err.to_string())
+}
+
+/// 提交后检查B站稿件是否已进入不可恢复的失败态。
+/// 新增投稿与更新投稿都要过这一关：只校验分P数量/数量正确，
+/// 会漏掉「媒体损坏导致转码失败」的稿件，使任务被误记为完成。
+pub(super) async fn ensure_remote_archive_not_failed(
+    context: &UploadContext,
+    auth: &AuthInfo,
+    task_id: &str,
+    bvid: &str,
+) -> Result<(), String> {
+    match fetch_remote_archive_state(context, auth, bvid).await {
+        Ok(Some((state, state_desc))) if is_remote_archive_state_failed(state) => {
+            let desc = remote_archive_state_label(state, &state_desc);
+            append_log(
+                &context.app_log_path,
+                &format!(
+                    "submission_remote_archive_rejected task_id={} bvid={} state={} desc={}",
+                    task_id, bvid, state, desc
+                ),
+            );
+            Err(build_archive_failed_error(state, &desc))
+        }
+        Ok(_) => Ok(()),
+        Err(err) => {
+            // 读取失败不阻断投稿判定，交给 refresh 兜底。
+            append_log(
+                &context.app_log_path,
+                &format!(
+                    "submission_remote_archive_state_skip task_id={} bvid={} err={}",
+                    task_id, bvid, err
+                ),
+            );
+            Ok(())
+        }
+    }
+}
+
+pub(super) fn is_remote_part_content_mismatch_error(err: &str) -> bool {
+    err.contains("远程分P内容与本次提交不一致")
+}
+
+pub(super) fn is_remote_transcode_failure_error(err: &str) -> bool {
+    err.contains("B站稿件状态异常")
+}
+
+/// 读取远端稿件的转码/审核状态。
+/// 返回 (state, state_desc)；读不到时返回 Ok(None)。
+///
+/// 投稿接口返回成功后，稿件仍可能在B站侧转码失败（state = -16）。
+/// 只校验分P数量/cid 会把这种情况误判为成功，必须额外看 state。
+pub(super) async fn fetch_remote_archive_state(
+    context: &UploadContext,
+    auth: &AuthInfo,
+    bvid: &str,
+) -> Result<Option<(i64, String)>, String> {
+    let bvid = bvid.trim();
+    if bvid.is_empty() {
+        return Ok(None);
+    }
+    let params = vec![("bvid".to_string(), bvid.to_string())];
+    let data = context
+        .bilibili
+        .get_json(
+            "https://member.bilibili.com/x/vupre/web/archive/view",
+            &params,
+            Some(auth),
+            false,
+        )
+        .await?;
+    let Some(archive) = data.get("archive") else {
+        return Ok(None);
+    };
+    let state = json_i64_compatible(archive.get("state")).unwrap_or(0);
+    let state_desc = json_string_compatible(archive.get("state_desc")).unwrap_or_default();
+    Ok(Some((state, state_desc)))
+}
+
+/// B站稿件状态是否代表「已经明确失败、不必再等」。
+///
+/// 注意不能写成 `state >= 0` 判成功：刚提交的稿件状态通常是
+/// -30 创建已提交 / -9 等待转码 / -1 待审 等过渡态，
+/// 若一律判失败，会把每一次正常投稿都误杀。
+/// 这里只拦「确定不会自己恢复」的真失败态；其余状态交给后续分P校验与 refresh 兜底。
+pub(super) fn is_remote_archive_state_failed(state: i64) -> bool {
+    matches!(
+        state,
+        REMOTE_STATE_TRANSCODE_FAILED  // -16 转码失败
+            | -12                       // 转储失败
+            | -11                       // 视频源待修
+            | -2                        // 被打回
+            | -3                        // 网警锁定
+            | -4                        // 被锁定
+            | -5                        // 管理员锁定
+            | -14                       // 临时回收站
+            | -100                      // 用户删除
+    )
+}
+
+/// 把B站 state 翻译成可读描述，便于用户判断。未知状态原样返回。
+pub(super) fn remote_archive_state_label(state: i64, state_desc: &str) -> String {
+    let trimmed = state_desc.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    match state {
+        -1 => "待审".to_string(),
+        -2 => "被打回".to_string(),
+        -3 => "网警锁定".to_string(),
+        -4 => "被锁定".to_string(),
+        -5 => "管理员锁定".to_string(),
+        -6 => "修复待审".to_string(),
+        -7 => "暂缓审核".to_string(),
+        -8 => "补档待审".to_string(),
+        -9 => "等待转码".to_string(),
+        -10 => "延迟审核".to_string(),
+        -11 => "视频源待修".to_string(),
+        -12 => "转储失败".to_string(),
+        -13 => "允许评论待审".to_string(),
+        -14 => "临时回收站".to_string(),
+        -15 => "分发中".to_string(),
+        -16 => "转码失败".to_string(),
+        -20 => "创建未提交".to_string(),
+        -30 => "创建已提交".to_string(),
+        -40 => "定时发布".to_string(),
+        -50 => "仅UP主可见".to_string(),
+        -100 => "用户删除".to_string(),
+        0 => "开放浏览".to_string(),
+        1 => "橙色通过".to_string(),
+        _ => String::new(),
+    }
+}
+
+/// 构造失败提示：区分「源视频可能损坏」与「稿件在B站侧被处理掉」，
+/// 避免把所有状态都错误地归结为源视频问题。
+pub(super) fn build_archive_failed_error(state: i64, desc: &str) -> String {
+    let advice = if matches!(state, REMOTE_STATE_TRANSCODE_FAILED | -11 | -12) {
+        "请检查源视频是否完整后重新投稿"
+    } else {
+        "请到B站创作中心查看稿件状态后处理"
+    };
+    let label = if desc.trim().is_empty() {
+        format!("state={}", state)
+    } else {
+        format!("state={} {}", state, desc)
+    };
+    format!("B站稿件状态异常（{}），{}", label, advice)
+}
+
+fn summarize_cid_list(cids: &[i64]) -> String {
+    let preview = cids
+        .iter()
+        .take(5)
+        .map(|cid| cid.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    if cids.len() > 5 {
+        format!("{}...", preview)
+    } else {
+        preview
+    }
+}
+
+/// 提交后按 cid 集合校验远端分P，确保B站实际生效的分P与本次提交一致。
+/// 只比数量无法发现“远端某个分P被换成了另一个视频”。
+pub(super) async fn verify_remote_part_cids(
+    context: &UploadContext,
+    auth: &AuthInfo,
+    task_id: &str,
+    bvid: &str,
+    expected_cids: &[i64],
+) -> Result<(), String> {
+    let mut expected_cids_sorted = expected_cids.to_vec();
+    expected_cids_sorted.sort_unstable();
+    let mut last_error: Option<String> = None;
+    for attempt in 1..=REMOTE_PART_VERIFY_RETRY_LIMIT {
+        // 先看B站稿件状态：转码失败等负状态必须判失败，
+        // 否则分P齐全但媒体损坏的稿件会被误记为投稿成功。
+        // 但刚提交后稿件可能仍停留在上一次的失败态，需要给 B 站时间切换，
+        // 所以先重试等待，最后一轮才判死。
+        match fetch_remote_archive_state(context, auth, bvid).await {
+            Ok(Some((state, state_desc))) if is_remote_archive_state_failed(state) => {
+                let desc = remote_archive_state_label(state, &state_desc);
+                let last_attempt = attempt >= REMOTE_PART_VERIFY_RETRY_LIMIT;
+                append_log(
+                    &context.app_log_path,
+                    &format!(
+                        "submission_remote_archive_rejected task_id={} bvid={} state={} desc={} attempt={} retrying={}",
+                        task_id, bvid, state, desc, attempt, !last_attempt
+                    ),
+                );
+                if !last_attempt {
+                    sleep(Duration::from_secs(REMOTE_PART_VERIFY_RETRY_WAIT_SECS)).await;
+                    continue;
+                }
+                return Err(build_archive_failed_error(state, &desc));
+            }
+            Ok(Some((state, state_desc))) => {
+                // 过渡态（-30 创建已提交 / -9 等待转码 / -1 待审 等）不算失败，
+                // 记录一下便于排查，然后继续走分P校验。
+                append_log(
+                    &context.app_log_path,
+                    &format!(
+                        "submission_remote_archive_state_pending task_id={} bvid={} state={} desc={}",
+                        task_id,
+                        bvid,
+                        state,
+                        remote_archive_state_label(state, &state_desc)
+                    ),
+                );
+            }
+            Ok(_) => {
+                // 读不到 state（Ok(None)）时不做判断，继续走分P校验。
+            }
+            Err(err) => {
+                if is_rate_limit_error(&err) {
+                    return Err(err);
+                }
+                append_log(
+                    &context.app_log_path,
+                    &format!(
+                        "submission_remote_archive_state_skip task_id={} bvid={} attempt={} err={}",
+                        task_id, bvid, attempt, err
+                    ),
+                );
+            }
+        }
+        match fetch_remote_archive_parts(context, auth, bvid).await {
+            Ok(remote_parts) => {
+                let mut actual: Vec<i64> = remote_parts.iter().map(|part| part.cid).collect();
+                actual.sort_unstable();
+                if actual == expected_cids_sorted {
+                    append_log(
+                        &context.app_log_path,
+                        &format!(
+                            "submission_remote_part_cids_verified task_id={} attempt={} parts={}",
+                            task_id,
+                            attempt,
+                            actual.len()
+                        ),
+                    );
+                    return Ok(());
+                }
+                last_error = Some(if actual.len() != expected_cids_sorted.len() {
+                    format!(
+                        "远程分P数量与本地不一致（本地={}，远程={}）",
+                        expected_cids_sorted.len(),
+                        actual.len()
+                    )
+                } else {
+                    format!(
+                        "远程分P内容与本次提交不一致（提交={}，远程={}）",
+                        summarize_cid_list(&expected_cids_sorted),
+                        summarize_cid_list(&actual)
+                    )
+                });
+            }
+            Err(err) => {
+                if is_rate_limit_error(&err) {
+                    append_log(
+                        &context.app_log_path,
+                        &format!(
+                            "submission_remote_part_cids_rate_limited task_id={} attempt={} err={}",
+                            task_id, attempt, err
+                        ),
+                    );
+                    return Err(err);
+                }
+                last_error = Some(err);
+            }
+        }
+        if attempt < REMOTE_PART_VERIFY_RETRY_LIMIT
+            && should_retry_remote_part_verification(last_error.as_deref())
+        {
+            append_log(
+                &context.app_log_path,
+                &format!(
+                    "submission_remote_part_cids_retry task_id={} attempt={} reason={}",
+                    task_id,
+                    attempt,
+                    last_error.as_deref().unwrap_or("unknown")
+                ),
+            );
+            sleep(Duration::from_secs(REMOTE_PART_VERIFY_RETRY_WAIT_SECS)).await;
+        }
+    }
+    Err(last_error.unwrap_or_else(|| "远程分P内容校验失败".to_string()))
+}
+
 pub(super) fn parse_remote_archive_part_count(
     item: &Value,
     expected_bvid: &str,
@@ -1138,10 +1673,48 @@ pub(super) async fn upload_output_segments_with_worker_pool(
         return Err("存在分段上传失败，请重试失败分P".to_string());
     }
 
+    // 分段明细可能指向已被清理的文件（例如重新投稿只重建了部分合并视频）。
+    // 这些「孤儿记录」必须先删掉：否则上传从序号最小的开始，第一条就报
+    // 「分段文件不存在」，整个投稿直接失败，后面真实存在的分段永远传不到。
+    // 不能只从队列里跳过——它们仍是 PENDING，会让「分段未全部上传」校验
+    // 永远不通过，任务卡死。
+    let orphan_segments: Vec<String> = detail
+        .output_segments
+        .iter()
+        .filter(|segment| segment.upload_status != "SUCCESS")
+        .filter(|segment| {
+            let path = segment.segment_file_path.trim();
+            path.is_empty() || !std::path::Path::new(path).exists()
+        })
+        .map(|segment| segment.segment_id.clone())
+        .collect();
+    if !orphan_segments.is_empty() {
+        append_log(
+            &submission_context.app_log_path,
+            &format!(
+                "submission_upload_drop_orphan_segments task_id={} count={}",
+                task_id,
+                orphan_segments.len()
+            ),
+        );
+        submission_context
+            .db
+            .with_conn(|conn| {
+                for segment_id in &orphan_segments {
+                    conn.execute(
+                        "DELETE FROM task_output_segment WHERE segment_id = ?1",
+                        [segment_id],
+                    )?;
+                }
+                Ok(())
+            })
+            .map_err(|err| format!("清理失效分段记录失败: {}", err))?;
+    }
     let mut pending_queue: VecDeque<String> = detail
         .output_segments
         .iter()
         .filter(|segment| segment.upload_status != "SUCCESS")
+        .filter(|segment| !orphan_segments.contains(&segment.segment_id))
         .map(|segment| segment.segment_id.clone())
         .collect();
     let mut active_uploads = FuturesUnordered::new();
@@ -1380,6 +1953,26 @@ pub(super) async fn run_submission_upload(context: UploadContext, task_id: Strin
     let client = build_submission_upload_client(context.app_log_path.as_ref());
     let mut parts: Vec<UploadedVideoPart> = Vec::new();
     let use_output_segments_upload = should_use_output_segments_upload(&detail, is_update_workflow);
+    // 更新流程需要区分“上次已提交到B站的分P”与“本次新上传的分P”：
+    // 前者可能与远端身份（cid/文件名）不一致，以后者只能追加在末尾。
+    let previously_submitted_segment_ids: HashSet<String> = if is_update_workflow {
+        detail
+            .output_segments
+            .iter()
+            .filter(|segment| {
+                segment.upload_status == "SUCCESS"
+                    && segment.cid.unwrap_or(0) > 0
+                    && segment
+                        .file_name
+                        .as_deref()
+                        .map(|value| !value.trim().is_empty())
+                        .unwrap_or(false)
+            })
+            .map(|segment| segment.segment_id.clone())
+            .collect()
+    } else {
+        HashSet::new()
+    };
 
     if use_output_segments_upload {
         auth = match load_auth_or_refresh_for_task(&context, &task_id, "submission_upload_loop")
@@ -1627,21 +2220,129 @@ pub(super) async fn run_submission_upload(context: UploadContext, task_id: Strin
             )?;
             return Err("存在分段缺少上传信息，请重新上传".to_string());
         }
-        let submit_result =
-            submit_video_update_in_batches(&context, &auth, &detail.task, &parts, aid, &csrf).await;
+        // 与远端分P对账：远端 cid/文件名权威，本次新分P只追加在末尾。
+        // 不做这一步时，编辑接口的整份全量替换会把用户在B站网页替换过的分P覆盖回旧视频。
+        let fresh_detail = load_task_detail(&submission_context, &task_id)?;
+        if fresh_detail.output_segments.len() != parts.len() {
+            append_log(
+                &context.app_log_path,
+                &format!(
+                    "submission_update_reconcile_count_mismatch task_id={} segments={} parts={}",
+                    task_id,
+                    fresh_detail.output_segments.len(),
+                    parts.len()
+                ),
+            );
+            update_submission_status_with_reason(
+                &submission_context,
+                &task_id,
+                "FAILED",
+                Some("分P与上传结果数量不一致，请重新上传"),
+            )?;
+            return Err("分P与上传结果数量不一致，请重新上传".to_string());
+        }
+        let bvid = detail.task.bvid.clone().unwrap_or_default();
+        // 稿件处于失败态时，远端分P列表是坏的（例如超时长导致转码失败）。
+        // 此时必须以本地为准覆盖，不能保留远端旧值，否则永远修不好。
+        let remote_archive_failed = match fetch_remote_archive_state(&context, &auth, &bvid).await {
+            Ok(Some((state, state_desc))) if is_remote_archive_state_failed(state) => {
+                append_log(
+                    &context.app_log_path,
+                    &format!(
+                        "submission_update_archive_failed_override task_id={} bvid={} state={} desc={}",
+                        task_id,
+                        bvid,
+                        state,
+                        remote_archive_state_label(state, &state_desc)
+                    ),
+                );
+                true
+            }
+            _ => false,
+        };
+        // 远端现有分P数：对账结果的前这么多个就是远端分P，分批提交时首批不能比它短。
+        // 远端失败态以本地覆盖，不保留远端分P，按 0 处理。
+        let mut remote_part_count = 0usize;
+        let reconciled = if remote_archive_failed {
+            // 直接采用本地顺序与 cid，替换掉远端损坏的分P。
+            ReconcileUpdatePartsOutcome {
+                parts: parts.clone(),
+                identity_updates: Vec::new(),
+                appended_local_titles: Vec::new(),
+            }
+        } else {
+            let remote_parts = fetch_remote_archive_parts(&context, &auth, &bvid).await?;
+            remote_part_count = remote_parts.len();
+            let local_parts: Vec<(String, bool, UploadedVideoPart)> = fresh_detail
+                .output_segments
+                .iter()
+                .zip(parts.iter())
+                .map(|(segment, part)| {
+                    let is_new = !previously_submitted_segment_ids.contains(&segment.segment_id);
+                    (segment.segment_id.clone(), is_new, part.clone())
+                })
+                .collect();
+            reconcile_update_parts_with_remote(&remote_parts, &local_parts)?
+        };
+        append_log(
+            &context.app_log_path,
+            &format!(
+                "submission_update_reconcile task_id={} remote_override={} final_parts={} identity_updates={} appended_local={}",
+                task_id,
+                remote_archive_failed,
+                reconciled.parts.len(),
+                reconciled.identity_updates.len(),
+                reconciled.appended_local_titles.len()
+            ),
+        );
+        if !reconciled.appended_local_titles.is_empty() {
+            append_log(
+                &context.app_log_path,
+                &format!(
+                    "submission_update_reconcile_append_local task_id={} titles={}",
+                    task_id,
+                    reconciled.appended_local_titles.join("|")
+                ),
+            );
+        }
+        if let Err(err) =
+            sync_segment_upload_identity(&submission_context, &reconciled.identity_updates)
+        {
+            append_log(
+                &context.app_log_path,
+                &format!(
+                    "submission_update_reconcile_sync_fail task_id={} err={}",
+                    task_id, err
+                ),
+            );
+        }
+        parts = reconciled.parts;
+        let expected_cids: Vec<i64> = parts.iter().map(|part| part.cid).collect();
+        let submit_result = submit_video_update_in_batches(
+            &context,
+            &auth,
+            &detail.task,
+            &parts,
+            remote_part_count,
+            aid,
+            &csrf,
+        )
+        .await;
         match submit_result {
             Ok(()) => {
-                if let Err(err) = verify_remote_part_count(
+                if let Err(err) = verify_remote_part_cids(
                     &context,
                     &auth,
                     &task_id,
                     detail.task.bvid.as_deref().unwrap_or(""),
-                    aid,
-                    parts.len(),
+                    &expected_cids,
                 )
                 .await
                 {
-                    if !is_remote_part_count_mismatch_error(&err) {
+                    if !is_remote_part_count_mismatch_error(&err)
+                        && !is_remote_part_content_mismatch_error(&err)
+                        && !is_remote_transcode_failure_error(&err)
+                    {
                         update_submission_status_with_reason(
                             &submission_context,
                             &task_id,
@@ -1839,6 +2540,26 @@ pub(super) async fn run_submission_upload(context: UploadContext, task_id: Strin
                         &format!(
                             "submission_upload_remote_part_mismatch task_id={} err={}",
                             task_id, err
+                        ),
+                    );
+                    return Err(err);
+                }
+                // 分P齐了不代表B站转码成功：媒体损坏时稿件会被判 -16 转码失败。
+                // 必须显式检查，否则损坏的投稿会被误记为完成。
+                if let Err(err) =
+                    ensure_remote_archive_not_failed(&context, &auth, &task_id, &result.bvid).await
+                {
+                    update_submission_status_with_reason(
+                        &submission_context,
+                        &task_id,
+                        "FAILED",
+                        Some(&err),
+                    )?;
+                    append_log(
+                        &context.app_log_path,
+                        &format!(
+                            "submission_upload_archive_rejected task_id={} bvid={} err={}",
+                            task_id, result.bvid, err
                         ),
                     );
                     return Err(err);
@@ -3220,10 +3941,11 @@ pub(super) async fn submit_video_update_in_batches(
     auth: &AuthInfo,
     task: &SubmissionTaskRecord,
     parts: &[UploadedVideoPart],
+    remote_part_count: usize,
     aid: i64,
     csrf: &str,
 ) -> Result<(), String> {
-    let batch_end_indexes = submission_batch_end_indexes(parts.len());
+    let batch_end_indexes = submission_update_batch_end_indexes(parts.len(), remote_part_count);
     if batch_end_indexes.len() <= 1 {
         submit_video_edit_with_refresh(context, auth, task, parts, aid, csrf, true).await?;
         return Ok(());

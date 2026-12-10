@@ -6,10 +6,22 @@ export const COVER_FONTS = [
   { value: "sourcehan", label: "思源黑体 Heavy", family: "CoverSourceHan" },
   { value: "puhuiti", label: "阿里巴巴普惠体 Heavy", family: "CoverPuHuiTi" },
 ];
-const STYLES = [
-  { fill: "#3BB54A", stroke: "#FFFFFF" },
-  { fill: "#FFFFFF", stroke: "#1F6B3A" },
-];
+// 默认排版取自竞品封面统计（2026-12，91 张）：横排 2~4 行，连成一块压在画面中下部；白字黑边为主，
+// 隔行换黄字或绿字强调；行高约占画面 15%~18%，行数越多字越小
+const WHITE = { fill: "#FFFFFF", stroke: "#111111" };
+const YELLOW = { fill: "#FFE033", stroke: "#111111" };
+const GREEN = { fill: "#4CD964", stroke: "#111111" };
+const LAYOUTS = {
+  1: { size: 165, styles: [WHITE] },
+  2: { size: 160, styles: [WHITE, YELLOW] },
+  3: { size: 150, styles: [WHITE, YELLOW, GREEN] },
+  4: { size: 140, styles: [WHITE, YELLOW, WHITE, GREEN] },
+};
+// 行距为字号的 1.25 倍（含描边，竞品约 1.2~1.3）；最后一行中心压在画面 85% 高度（单行放在 70%），从下往上排
+const LINE_GAP = 1.25;
+const LAST_LINE_Y = 85;
+// 按 1080p 估算一行的宽度（单位：字号）：汉字和全角符号算 1，半角字符算 0.55
+const textUnits = (text) => Array.from(text).reduce((n, ch) => n + (ch.charCodeAt(0) < 0x2000 ? 0.55 : 1), 0);
 // 竖排：逐字从上往下排，字距为字号的 1.05 倍；句读符号挪到字格右上角
 const V_LINE = 1.05;
 const V_PUNCT = "，。、．,.";
@@ -19,28 +31,96 @@ export async function ensureCoverFonts() {
   await Promise.all(COVER_FONTS.map((f) => document.fonts.load(`900 100px "${f.family}"`).catch(() => null)));
 }
 
-/** 封面文字按空格分段，每段一个文字块 */
-export const splitCoverText = (text) => String(text || "").split(/\s+/).map((t) => t.trim()).filter(Boolean);
+/** 封面最多几行：再多字号就压得太小（竞品 2~4 行） */
+const MAX_COVER_LINES = 4;
+// 单行超过几个字（半角算半个）就尝试在句中标点处拆行，与后端 COVER_MAX_LINE_CHARS 一致
+const MAX_LINE_UNITS = 10;
+const LINE_BREAK_PUNCT = "？！，。；：?!,;";
+
+// 按空白分段；两侧都是字母数字的空白（英文单词之间）合成一个空格、不分段，与后端 cover_lines 一致。
+// 不用正则后行断言：旧版 Safari / WKWebView 不支持，整个模块会加载失败
+const isAlnum = (ch) => /^[A-Za-z0-9]$/.test(ch || "");
+const splitOnSpaces = (text) => {
+  const chars = Array.from(String(text || "").trim());
+  const lines = [""];
+  chars.forEach((ch, i) => {
+    if (!/\s/.test(ch)) {
+      lines[lines.length - 1] += ch;
+      return;
+    }
+    const prev = chars.slice(0, i).reverse().find((c) => !/\s/.test(c));
+    const next = chars.slice(i + 1).find((c) => !/\s/.test(c));
+    const cur = lines[lines.length - 1];
+    if (isAlnum(prev) && isAlnum(next)) {
+      if (!cur.endsWith(" ")) lines[lines.length - 1] = `${cur} `;
+    } else if (cur) {
+      lines.push("");
+    }
+  });
+  return lines.map((t) => t.trim()).filter(Boolean);
+};
 
 /**
- * 默认排版：文字块依次竖排在人物区域另一侧（没标人物区域时放在左侧），两种配色交替
+ * 封面文字按空格分段，每段一个文字块；英文单词之间的空格（两侧都是字母或数字）不分段。
+ * 超过 4 段时反复把合起来最短的相邻两段并成一行，直到 4 行以内。
+ */
+export const splitCoverText = (text) => {
+  const lines = splitOnSpaces(text);
+  while (lines.length > MAX_COVER_LINES) {
+    let best = 0;
+    for (let i = 1; i < lines.length - 1; i += 1) {
+      if (textUnits(lines[i]) + textUnits(lines[i + 1]) < textUnits(lines[best]) + textUnits(lines[best + 1])) best = i;
+    }
+    const [a, b] = [lines[best], lines[best + 1]];
+    lines.splice(best, 2, /[A-Za-z0-9]$/.test(a) && /^[A-Za-z0-9]/.test(b) ? `${a} ${b}` : a + b);
+  }
+  // 行数还有余量时，超过 10 个字的行在中间的标点后拆成两行（如“我接句细说？细说不可能”）
+  for (let i = 0; i < lines.length && lines.length < MAX_COVER_LINES; i += 1) {
+    const chars = Array.from(lines[i]);
+    if (textUnits(lines[i]) <= MAX_LINE_UNITS) continue;
+    let cut = -1;
+    chars.forEach((ch, k) => {
+      if (k > 0 && k < chars.length - 1 && LINE_BREAK_PUNCT.includes(ch) && (cut < 0 || Math.abs(k + 1 - chars.length / 2) < Math.abs(cut - chars.length / 2))) cut = k + 1;
+    });
+    if (cut > 0) {
+      lines.splice(i, 1, chars.slice(0, cut).join(""), chars.slice(cut).join(""));
+      i -= 1;
+    }
+  }
+  return lines;
+};
+
+/**
+ * 默认排版：每行一个文字块，上下排在人物区域另一侧（没标人物区域时放在左侧）；
+ * 各行连成一块压在画面中下部，字号、配色按行数套用竞品常见版式，字太多放不下时缩小字号。
  * personBox 为 {x, y, w, h}（百分比）
  */
 export function layoutBlocks(texts, personBox, prev = []) {
   const box = personBox || { x: 55, y: 0, w: 45, h: 100 };
-  const leftFree = box.x;
-  const rightFree = 100 - box.x - box.w;
-  const [from, to] = leftFree >= rightFree ? [2, Math.max(2, box.x - 2)] : [box.x + box.w + 2, 98];
+  // 文字放在人物区域另一侧，并伸进人物框靠文字一侧的三成：竞品的字会压住人物身体
+  // （右边界中位在画面 75%），这个范围到不了脸
+  const onLeft = box.x >= 100 - box.x - box.w;
+  const [from, to] = onLeft ? [2, box.x + box.w * 0.3] : [box.x + box.w * 0.7, 98];
   const n = Math.max(1, texts.length);
-  const gap = 84 / n;
+  const layout = LAYOUTS[n] || {
+    size: Math.max(90, Math.round(650 / n)),
+    styles: Array.from({ length: n }, (_, i) => (i % 2 ? YELLOW : WHITE)),
+  };
+  // 整张封面统一字号，取最长一行放得下的最大值（画面按 16:9 算，扣掉两侧描边）
+  const longest = Math.max(1, ...texts.map(textUnits));
+  const size = Math.max(60, Math.min(layout.size, Math.floor((((to - from) / 100) * 1920 - 20) / longest)));
+  // 各行连成一块，不留空档；行数多到顶出画面时整体下移
+  const gap = ((size * LINE_GAP) / 1080) * 100;
+  const last = n === 1 ? 70 : LAST_LINE_Y;
+  const top = Math.max(gap / 2 + 2, last - gap * (n - 1));
   return texts.map((text, i) => ({
     text,
     x: (from + to) / 2,
-    y: 10 + gap * (i + 0.5),
-    size: 96,
+    y: Math.round((top + gap * i) * 10) / 10,
+    size,
     rotate: 0,
     strokeWidth: 10,
-    ...STYLES[i % 2],
+    ...layout.styles[i],
     ...(prev[i] ? { fill: prev[i].fill, stroke: prev[i].stroke, strokeWidth: prev[i].strokeWidth } : {}),
   }));
 }

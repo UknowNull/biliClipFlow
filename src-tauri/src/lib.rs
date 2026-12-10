@@ -208,6 +208,7 @@ pub fn run() {
                 app_log_path: Arc::clone(&app.state::<AppState>().app_log_path),
                 app_data_dir: app_dir.clone(),
             });
+            commands::competitor_worker::start(app.handle().clone(), app_dir.clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -276,6 +277,17 @@ pub fn run() {
             commands::auto_clip::anchor_clip_profile_get,
             commands::auto_clip::anchor_clip_profile_set,
             commands::auto_clip::anchor_voiceprint_get,
+            commands::auto_clip::anchor_asr_corrections_get,
+            commands::auto_clip::anchor_asr_corrections_set,
+            commands::competitor::competitor_up_list,
+            commands::competitor::competitor_up_save,
+            commands::competitor::competitor_up_delete,
+            commands::competitor::competitor_clip_reassign,
+            commands::competitor::competitor_up_info,
+            commands::competitor::competitor_clip_counts,
+            commands::competitor::competitor_clip_list,
+            commands::competitor_run::competitor_compare_run,
+            commands::competitor_run::competitor_compare_get,
             commands::auto_clip::anchor_voiceprint_enroll,
             commands::auto_clip::auto_clip_settings_get,
             commands::auto_clip::auto_clip_settings_save,

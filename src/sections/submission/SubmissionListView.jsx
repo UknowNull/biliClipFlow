@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   buildMergeItemsFromSources,
   canConfirmRemoteMissing,
@@ -191,11 +191,63 @@ export default function SubmissionListView({
 
   const [resegmentVideoSeconds, setResegmentVideoSeconds] = useState(0);
 
+  // 各合并视频的时长缓存（id → 秒）。「合并全部」模式下要累加每个视频的
+  // 段数，需要拿到全部时长；缓存避免改分段参数时重复探测。
+  const [resegmentDurations, setResegmentDurations] = useState({});
+
+
   const [resegmentMode, setResegmentMode] = useState("SPECIFIED");
 
   const [resegmentMergedVideos, setResegmentMergedVideos] = useState([]);
 
   const [resegmentMergedId, setResegmentMergedId] = useState("");
+
+  // 「合并全部」模式下要累加每个合并视频各自的段数，需要全部时长。
+  // 逐个探测并缓存，避免用户改分段时长时反复探测。
+  useEffect(() => {
+    if (!resegmentOpen) return;
+    const targets = Array.isArray(resegmentMergedVideos) ? resegmentMergedVideos : [];
+    const ids =
+      resegmentMode === "SPECIFIED"
+        ? resegmentMergedId
+          ? [String(resegmentMergedId)]
+          : []
+        : targets.map((item) => String(item?.id || "")).filter(Boolean);
+    if (!ids.length) return;
+    const missing = targets.filter((item) => {
+      const id = String(item?.id || "");
+      return id && ids.includes(id) && !(resegmentDurations[id] > 0) && item?.videoPath;
+    });
+    if (!missing.length) return;
+    let cancelled = false;
+    void (async () => {
+      const next = {};
+      for (const item of missing) {
+        try {
+          const duration = await invokeCommand("video_duration", { path: item.videoPath });
+          const seconds = Number(duration);
+          if (Number.isFinite(seconds) && seconds > 0) {
+            next[String(item.id)] = seconds;
+          }
+        } catch {
+          // 单个视频探测失败不影响其他
+        }
+      }
+      if (!cancelled && Object.keys(next).length) {
+        setResegmentDurations((prev) => ({ ...prev, ...next }));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    resegmentOpen,
+    resegmentMode,
+    resegmentMergedId,
+    resegmentMergedVideos,
+    resegmentDurations,
+  ]);
 
   const [resegmentIntegrateCurrent, setResegmentIntegrateCurrent] = useState(false);
 
@@ -1777,6 +1829,43 @@ export default function SubmissionListView({
     return Math.ceil(duration / segmentSeconds);
   };
 
+  /**
+   * 重新分段模式下「预计分段数」要统计的合并视频集合。
+   *
+   * 「合并全部合并视频」会对每个合并视频各自分段再拼成一个投稿，
+   * 所以总段数是各自段数之和，不能只算当前选中的那一个——
+   * 原来这里只取 resegmentVideoSeconds（单个），选「全部」时提示严重偏小。
+   */
+  const resegmentCountMergedIds = () => {
+    if (resegmentMode !== "SPECIFIED") {
+      return (Array.isArray(resegmentMergedVideos) ? resegmentMergedVideos : [])
+        .map((item) => String(item?.id || ""))
+        .filter(Boolean);
+    }
+    return resegmentMergedId ? [String(resegmentMergedId)] : [];
+  };
+
+
+  /** 「合并全部」时累加所有合并视频的段数 */
+  const resolveResegmentTotalCount = (segmentSecondsValue) => {
+    const ids = resegmentCountMergedIds();
+    if (!ids.length) return null;
+    let total = 0;
+    for (const id of ids) {
+      const cached = resegmentDurations?.[id];
+      const seconds =
+        cached > 0
+          ? cached
+          : String(id) === String(resegmentMergedId)
+            ? resegmentVideoSeconds
+            : 0;
+      const count = resolveResegmentCount(seconds, segmentSecondsValue);
+      if (count == null) return null;
+      total += count;
+    }
+    return total;
+  };
+
   const totalPages = Math.max(1, Math.ceil(totalTasks / pageSize));
 
   const currentPageTaskIds = tasks
@@ -2541,10 +2630,7 @@ export default function SubmissionListView({
                   <div className="space-y-1">
                     <div className="text-xs text-[var(--muted)]">预计分段数</div>
                     <div className="rounded-lg border border-black/10 bg-black/5 px-3 py-2">
-                      {resolveResegmentCount(
-                        resegmentVideoSeconds,
-                        resegmentSeconds,
-                      ) ?? "-"}
+                      {resolveResegmentTotalCount(resegmentSeconds) ?? "-"}
                     </div>
                   </div>
                 </div>
@@ -2586,6 +2672,12 @@ export default function SubmissionListView({
                   </div>
                 ) : null}
                 <div className="mt-4 space-y-3 text-sm text-[var(--ink)]">
+                  {repostMergedVideos.length > 1 ? (
+                    <div className="rounded-lg border border-[rgba(31,79,184,0.25)] bg-[#EEF3FF] px-3 py-2 text-xs leading-relaxed text-[#1F4FB8]">
+                      该任务包含 {repostMergedVideos.length} 个合并视频。选择「全部重新投稿」会下载全部分段并各自按原分P数重新分段；
+                      选择「指定合并视频」只处理选中的那个，覆盖它对应的分P，其他分P保持不变。
+                    </div>
+                  ) : null}
                   <div className="space-y-2">
                     <div className="text-xs text-[var(--muted)]">重新投稿模式</div>
                     <label className="flex items-center gap-2">
@@ -2602,7 +2694,7 @@ export default function SubmissionListView({
                         checked={repostMode === "MERGE_ALL"}
                         onChange={() => setRepostMode("MERGE_ALL")}
                       />
-                      <span>合并全部合并视频</span>
+                      <span>全部重新投稿（下载全部合并视频，各自按原分P数分段）</span>
                     </label>
                     <label className="flex items-center gap-2">
                       <input

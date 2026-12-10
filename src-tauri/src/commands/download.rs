@@ -1709,6 +1709,75 @@ async fn handle_integration_download(
     }
 }
 
+/// 取视频首个分P的 cid。竞品切片都是单P，取第一个即可。
+async fn resolve_video_cid(context: &DownloadContext, bvid: &str) -> Option<i64> {
+    let params = vec![("bvid".to_string(), bvid.to_string())];
+    let auth = load_auth(context);
+    let url = format!("{}/x/web-interface/view", context.bilibili.base_url());
+    let data = match context
+        .bilibili
+        .get_json(&url, &params, auth.as_ref(), false)
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            crate::utils::append_log(
+                context.app_log_path.as_path(),
+                &format!("resolve_cid_failed bvid={} err={}", bvid, e),
+            );
+            return None;
+        }
+    };
+    // 两种响应形态都要兼容：
+    //   标准：{ "code":0, "data": { "cid": ... } }
+    //   平铺：{ "cid": ..., "bvid": ... }（部分通道直出，没有 code/data 包装）
+    let cid = data
+        .get("data")
+        .and_then(|d| d.get("cid"))
+        .or_else(|| data.get("cid"))
+        .and_then(|v| v.as_i64());
+    cid.filter(|v| *v > 0)
+}
+
+/// 供竞品分析调用：把一条 B站视频登记到下载队列，存到指定目录。
+/// 只负责入队，进度与完成由现有下载队列维护。
+pub async fn enqueue_competitor_download(
+    state: &AppState,
+    bvid: &str,
+    title: &str,
+    target_dir: &str,
+) -> Result<i64, String> {
+    let context = DownloadContext::from_state(state);
+    // 必须先取到真实 cid：playurl 接口传 cid=0 会直接返回 -400 请求错误，
+    // 下载永远不会真正开始。
+    let cid = resolve_video_cid(&context, bvid)
+        .await
+        .ok_or_else(|| format!("获取 {} 的 cid 失败", bvid))?;
+    let request = DownloadRequest {
+        video_url: format!("https://www.bilibili.com/video/{}", bvid),
+        parts: vec![DownloadPart {
+            cid,
+            title: title.to_string(),
+            duration: None,
+            target_path: Some(format!("{}/{}.mp4", target_dir.trim_end_matches('/'), bvid)),
+        }],
+        config: DownloadConfig {
+            download_name: Some(bvid.to_string()),
+            download_path: Some(target_dir.to_string()),
+            resolution: None,
+            codec: None,
+            format: Some("mp4".to_string()),
+            content: None,
+        },
+        source_type: Some("COMPETITOR".to_string()),
+    };
+    let records = create_download_tasks(context, request).await?;
+    records
+        .first()
+        .map(|record| record.id)
+        .ok_or_else(|| "未能创建下载任务".to_string())
+}
+
 async fn create_download_task(
     context: DownloadContext,
     request: DownloadRequest,
@@ -1720,7 +1789,7 @@ async fn create_download_task(
         .ok_or_else(|| "No download task created".to_string())
 }
 
-async fn create_download_tasks(
+pub(super) async fn create_download_tasks(
     context: DownloadContext,
     request: DownloadRequest,
 ) -> Result<Vec<DownloadTaskCreateResult>, String> {

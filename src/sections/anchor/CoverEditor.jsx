@@ -61,7 +61,7 @@ export default function CoverEditor({ anchor, clip, currentTime, onSaved }) {
         // 第一次打开：取切片中点的画面，封面文字按空格分段排版
         const frame = await grabFrame(null);
         if (!alive) return;
-        const texts = splitCoverText(clip.coverText || clip.titles?.[0] || "");
+        const texts = splitCoverText(clip.coverText || String(clip.titles?.[0] || "").replace(/^【[^】]*】/, ""));
         save({ version: 1, frame, font: COVER_FONTS[0].value, blocks: layoutBlocks(texts, box) });
       } catch (err) {
         if (alive) setMessage(err?.message || "生成封面失败");

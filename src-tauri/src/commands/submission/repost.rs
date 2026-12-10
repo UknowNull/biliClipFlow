@@ -151,7 +151,7 @@ pub async fn submission_repost(
             )
             .await;
         }
-        let missing_sources = collect_missing_source_files(&detail.source_videos);
+        let missing_sources = collect_missing_source_files(&context, &task_id, &detail.source_videos);
         if !missing_sources.is_empty() {
             return handle_full_reprocess_missing_sources(
                 &state,
@@ -244,7 +244,7 @@ pub async fn submission_repost(
             request.merged_video_id,
         );
         let sources_ready = !reprocess_source_paths.is_empty()
-            && collect_missing_source_paths(&reprocess_source_paths).is_empty();
+            && collect_unready_source_paths(&context, &detail.task.task_id, &reprocess_source_paths).is_empty();
         let source_override = if mode == ReprocessMode::Specified {
             Some(reprocess_source_paths.clone())
         } else {
@@ -714,26 +714,53 @@ pub async fn submission_repost(
             });
             return Ok(ApiResponse::success("重新投稿已启动".to_string()));
         }
-        let merge_all_sources = collect_sources_for_merge_all(&context, &task_id, &merge_all_list);
-        let mut merge_inputs = Vec::with_capacity(merge_all_list.len());
+        // 每个合并视频各自分段，而不是先把它们拼成一个再切：
+        // 拼接后按固定时长切会切断原有分P边界，分P结构就和已投稿的对不上。
+        // 段数优先取 part_count（该合并视频绑定过的分P数），缺失时才用固定时长切。
+        //
+        // 缺失的合并视频要一次性全部排队下载：原来遇到第一个缺失就返回，
+        // 其余的永远不会被建任务，续跑时又因「任务数==完成数」误判为就绪，
+        // 任务就永久卡在分段中。
+        let missing: Vec<&MergedVideoRecord> = merge_all_list
+            .iter()
+            .filter(|merged| {
+                let path = merged.video_path.clone().unwrap_or_default();
+                path.trim().is_empty() || !PathBuf::from(&path).exists()
+            })
+            .collect();
+        if !missing.is_empty() {
+            let (queued, blocked) = queue_restore_for_missing_merged(
+                &context,
+                &state.app_log_path,
+                &workflow_config,
+                &task_id,
+                integrate_current_bvid,
+                &missing,
+            )
+            .await?;
+            if !blocked.is_empty() {
+                return Ok(ApiResponse::error(format!(
+                    "以下合并视频缺失且无法从网盘恢复：{}",
+                    blocked.join("、")
+                )));
+            }
+            if queued > 0 {
+                return Ok(ApiResponse::success(format!(
+                    "{} 个合并视频缺失，已创建网盘下载任务，下载完成后自动重新投稿",
+                    queued
+                )));
+            }
+        }
+        let mut merge_inputs: Vec<(i64, PathBuf, usize)> = Vec::with_capacity(merge_all_list.len());
         for merged in &merge_all_list {
             let path = merged.video_path.clone().unwrap_or_default();
-            if path.trim().is_empty() {
-                return Ok(ApiResponse::error("合并视频路径为空"));
-            }
             let path_buf = PathBuf::from(path);
-            if !path_buf.exists() {
-                return Ok(ApiResponse::error("合并视频文件不存在"));
-            }
-            merge_inputs.push(path_buf);
+            let part_count = resolve_merged_part_count(&context, &task_id, merged.id)?;
+            merge_inputs.push((merged.id, path_buf, part_count));
         }
-        let merge_output = build_merge_output_path_for_task(&base_dir, &detail.task);
         let context_clone = context.clone();
         let task_id_clone = task_id.clone();
         let output_dir_clone = output_dir.clone();
-        let merge_output_for_merge = merge_output.clone();
-        let merge_output_for_segment = merge_output.clone();
-        let merge_output_for_save = merge_output.clone();
         let segment_prefix = detail.task.segment_prefix.clone();
         let app_log_path = state.app_log_path.clone();
         tauri::async_runtime::spawn(async move {
@@ -744,166 +771,112 @@ pub async fn submission_repost(
                 Some("SEGMENTING"),
                 70.0,
             );
-            if !run_reprocess_merge(
-                &context_clone,
-                &task_id_clone,
-                merge_inputs.clone(),
-                merge_output_for_merge,
-                app_log_path.as_ref(),
-                "重新投稿",
-                "submission_repost_merge_fail",
-            )
-            .await
-            {
-                return;
-            }
-            let segment_outputs = if should_segment {
-                if enable_segmentation {
-                    let merge_output_for_segment_clone = merge_output_for_segment.clone();
-                    match tauri::async_runtime::spawn_blocking(move || {
-                        segment_file_with_options(
-                            &merge_output_for_segment_clone,
-                            &output_dir_clone,
-                            segment_seconds,
+            // 逐段处理：先全部切完并校验，再统一落库，避免中途失败留下
+            // 「一部分已替换、一部分还是旧行」的不一致状态。
+            let mut planned: Vec<(i64, PathBuf, Vec<PathBuf>)> =
+                Vec::with_capacity(merge_inputs.len());
+            for (merged_id, path, part_count) in merge_inputs {
+                // 每个合并视频用独立子目录：文件都叫 part_000.mp4，
+                // 共用目录会互相覆盖，且 ffmpeg 遇到已存在文件时不覆盖却返回成功。
+                let seg_dir = output_dir_clone.join(format!("merged_{}", merged_id));
+                let path_for_segment = path.clone();
+                let seg_seconds = segment_seconds;
+                let outputs = match tauri::async_runtime::spawn_blocking(move || {
+                    if part_count > 0 {
+                        crate::processing::segment_file_into_parts(
+                            &path_for_segment,
+                            &seg_dir,
+                            part_count,
                             false,
                             false,
                         )
-                    })
-                    .await
-                    {
-                        Ok(result) => result,
-                        Err(_) => Err("Failed to segment video".to_string()),
+                    } else {
+                        segment_file_with_options(
+                            &path_for_segment,
+                            &seg_dir,
+                            seg_seconds,
+                            false,
+                            false,
+                        )
                     }
-                } else {
-                    Ok(vec![merge_output_for_segment.clone()])
-                }
-            } else {
-                Ok(Vec::new())
-            };
-            match segment_outputs {
-                Ok(outputs) => {
-                    if should_segment && outputs.is_empty() {
+                })
+                .await
+                {
+                    Ok(result) => result,
+                    Err(_) => Err("Failed to segment video".to_string()),
+                };
+                match outputs {
+                    Ok(list) if !list.is_empty() => {
+                        planned.push((merged_id, path, list));
+                    }
+                    Ok(_) => {
                         let _ = mark_submission_failure(
                             &context_clone,
                             &task_id_clone,
                             Some("SEGMENTING"),
-                            "重新投稿未生成任何分段文件",
-                        );
-                        append_log(
-                            app_log_path.as_ref(),
-                            &format!("submission_repost_empty_outputs task_id={}", task_id_clone),
-                        );
-                        return;
-                    }
-                    if let Err(err) = context_clone.db.with_conn(|conn| {
-                        conn.execute(
-                            "DELETE FROM merged_video WHERE task_id = ?1",
-                            [&task_id_clone],
-                        )?;
-                        conn.execute(
-                            "DELETE FROM task_output_segment WHERE task_id = ?1",
-                            [&task_id_clone],
-                        )?;
-                        Ok(())
-                    }) {
-                        let _ = mark_submission_failure(
-                            &context_clone,
-                            &task_id_clone,
-                            Some("SEGMENTING"),
-                            &format!("重新投稿清理旧合并/分段记录失败: {}", err),
+                            &format!("合并视频 {} 未生成任何分段文件", merged_id),
                         );
                         append_log(
                             app_log_path.as_ref(),
                             &format!(
-                                "submission_repost_cleanup_fail task_id={} err={}",
-                                task_id_clone, err
+                                "submission_repost_empty_outputs task_id={} merged_id={}",
+                                task_id_clone, merged_id
                             ),
                         );
                         return;
                     }
-                    let merged_id = match save_merged_video(
-                        &context_clone,
-                        &task_id_clone,
-                        &merge_output_for_save,
-                    ) {
-                        Ok(merged_id) => merged_id,
-                        Err(err) => {
-                            let _ = mark_submission_failure(
-                                &context_clone,
-                                &task_id_clone,
-                                Some("SEGMENTING"),
-                                &format!("重新投稿保存合并视频失败: {}", err),
-                            );
-                            append_log(
-                                app_log_path.as_ref(),
-                                &format!(
-                                    "submission_repost_save_fail task_id={} err={}",
-                                    task_id_clone, err
-                                ),
-                            );
-                            return;
-                        }
-                    };
-                    if let Err(err) = save_merged_source_bindings(
-                        &context_clone,
-                        &task_id_clone,
-                        merged_id,
-                        &merge_all_sources,
-                    ) {
+                    Err(err) => {
+                        let _ = mark_submission_failure(
+                            &context_clone,
+                            &task_id_clone,
+                            Some("SEGMENTING"),
+                            &format!("重新投稿分段失败: {}", err),
+                        );
                         append_log(
                             app_log_path.as_ref(),
                             &format!(
-                "submission_repost_bind_sources_fail task_id={} merged_id={} err={}",
-                task_id_clone, merged_id, err
-              ),
+                                "submission_repost_segment_fail task_id={} merged_id={} err={}",
+                                task_id_clone, merged_id, err
+                            ),
                         );
+                        return;
                     }
-                    if should_segment {
-                        if let Err(err) = save_output_segments(
-                            &context_clone,
-                            &task_id_clone,
-                            &outputs,
-                            Some(merged_id),
-                            segment_prefix.as_deref(),
-                        ) {
-                            let _ = mark_submission_failure(
-                                &context_clone,
-                                &task_id_clone,
-                                Some("SEGMENTING"),
-                                &format!("重新投稿保存分段失败: {}", err),
-                            );
-                            append_log(
-                                app_log_path.as_ref(),
-                                &format!(
-                                    "submission_repost_save_fail task_id={} err={}",
-                                    task_id_clone, err
-                                ),
-                            );
-                            return;
-                        }
-                    }
-                    finalize_reprocess_success(
-                        &context_clone,
-                        &task_id_clone,
-                        "submission_repost_ok",
-                    );
                 }
-                Err(err) => {
+            }
+            for (merged_id, _path, outputs) in planned {
+                if let Err(err) = replace_segments_for_merged(
+                    &context_clone,
+                    &task_id_clone,
+                    merged_id,
+                    &outputs,
+                    segment_prefix.as_deref(),
+                ) {
                     let _ = mark_submission_failure(
                         &context_clone,
                         &task_id_clone,
                         Some("SEGMENTING"),
-                        &format!("重新投稿分段失败: {}", err),
+                        &format!("重新投稿保存分段失败: {}", err),
                     );
                     append_log(
                         app_log_path.as_ref(),
                         &format!(
-                            "submission_repost_segment_fail task_id={} err={}",
-                            task_id_clone, err
+                            "submission_repost_save_fail task_id={} merged_id={} err={}",
+                            task_id_clone, merged_id, err
                         ),
                     );
+                    return;
                 }
+                let _ = record_merged_part_count(
+                    &context_clone,
+                    &task_id_clone,
+                    merged_id,
+                    outputs.len(),
+                );
             }
+            if !integrate_current_bvid {
+                let _ = reset_segments_for_new_bvid(&context_clone, &task_id_clone);
+            }
+            finalize_reprocess_success(&context_clone, &task_id_clone, "submission_repost_ok");
         });
         return Ok(ApiResponse::success("重新投稿已启动".to_string()));
     }
@@ -948,7 +921,7 @@ pub async fn submission_repost(
         return Ok(ApiResponse::error("请至少添加一个源视频"));
     }
 
-    let missing_sources = collect_missing_source_files(&detail.source_videos);
+    let missing_sources = collect_missing_source_files(&context, &task_id, &detail.source_videos);
     if !missing_sources.is_empty() {
         if let Some(response) = try_repost_with_existing_merged_assets(
             &state,
@@ -996,8 +969,13 @@ pub async fn submission_repost(
     Ok(ApiResponse::success("重新投稿已启动".to_string()))
 }
 
-pub(super) fn collect_missing_source_files(sources: &[TaskSourceVideoRecord]) -> Vec<String> {
+pub(super) fn collect_missing_source_files(
+    context: &SubmissionContext,
+    task_id: &str,
+    sources: &[TaskSourceVideoRecord],
+) -> Vec<String> {
     let mut missing = Vec::new();
+    let mut existing_paths = Vec::new();
     for source in sources {
         if source.source_file_path.trim().is_empty() {
             continue;
@@ -1005,9 +983,43 @@ pub(super) fn collect_missing_source_files(sources: &[TaskSourceVideoRecord]) ->
         let path = Path::new(&source.source_file_path);
         if !path.exists() {
             missing.push(source.source_file_path.clone());
+        } else {
+            existing_paths.push(source.source_file_path.clone());
+        }
+    }
+    // 文件存在但只下载了一部分的源视频，同样必须重新下载补齐：
+    // 否则会拿半截文件切段，产出损坏码流导致B站转码失败。
+    for partial in collect_partial_source_paths(context, task_id, &existing_paths) {
+        if !missing.contains(&partial) {
+            missing.push(partial);
         }
     }
     missing
+}
+
+/// 本地源视频是否“未就绪”：不存在，或存在但只下载了一部分。
+///
+/// 只看 `exists()` 不够：aria2c 中断后留下的是半截文件，文件存在但内容残缺，
+/// 直接拿去 copy 切段会切出损坏码流，合并后整条投稿被B站判转码失败。
+/// 这里用「文件实际大小明显小于下载记录总大小」判定未就绪。
+///
+/// 容差是必要的：DASH 源的 `progress_total` 是 video+audio 两个流的 content-length 之和，
+/// 而合并时会重编码音轨（如 320k→192k），产物天然小于总和（实测约 98.4%）。
+/// 没有容差会把这类完整文件误判为半截，进而删掉完整的 4.5GB 文件重新下载。
+pub(super) fn is_partial_download_file(path: &Path, expected_total: i64) -> bool {
+    if expected_total <= 0 {
+        return false;
+    }
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    let actual = meta.len() as i64;
+    if actual >= expected_total {
+        return false;
+    }
+    // 允许 4MB 或 2% 的偏差（取较大者），覆盖 DASH 音轨重编码带来的体积缩小。
+    let tolerance = (expected_total / 50).max(4 * 1024 * 1024);
+    expected_total - actual > tolerance
 }
 
 pub(super) fn collect_missing_source_paths(paths: &[String]) -> Vec<String> {
@@ -1022,6 +1034,72 @@ pub(super) fn collect_missing_source_paths(paths: &[String]) -> Vec<String> {
         }
     }
     missing
+}
+
+/// 在上面「文件不存在」的基础上，叠加「文件存在但内容不完整」的判定。
+/// 重新投稿/重分段路径必须用这个版本，否则半截文件会被当成就绪直接切段。
+pub(super) fn collect_unready_source_paths(
+    context: &SubmissionContext,
+    task_id: &str,
+    paths: &[String],
+) -> Vec<String> {
+    let mut unready = collect_missing_source_paths(paths);
+    let existing: Vec<String> = paths
+        .iter()
+        .filter(|path| {
+            let trimmed = path.trim();
+            !trimmed.is_empty() && Path::new(trimmed).exists()
+        })
+        .cloned()
+        .collect();
+    for partial in collect_partial_source_paths(context, task_id, &existing) {
+        if !unready.contains(&partial) {
+            unready.push(partial);
+        }
+    }
+    unready
+}
+
+/// 在“文件不存在”之外，进一步筛出「文件存在但内容不完整」的源视频。
+/// 这类源视频必须重新下载补齐后才能开始剪辑，不能静默按完整文件处理。
+pub(super) fn collect_partial_source_paths(
+    context: &SubmissionContext,
+    task_id: &str,
+    paths: &[String],
+) -> Vec<String> {
+    let Ok(records) = load_integrated_download_records(context, task_id) else {
+        return Vec::new();
+    };
+    let mut total_by_path: HashMap<String, i64> = HashMap::new();
+    for record in records {
+        // 正在下载中（status=1）的记录跳过：文件必然小于总大小，
+        // 若在此判为“半截”会重新排队并清掉老任务的输出，
+        // 造成两个 writer 抢同一路径。
+        if record.status == 1 {
+            continue;
+        }
+        let runtime_path = normalize_runtime_source_path(context, &record.local_path);
+        if runtime_path.trim().is_empty() {
+            continue;
+        }
+        if record.progress_total > 0 {
+            total_by_path.insert(runtime_path, record.progress_total);
+        }
+    }
+    let mut partial = Vec::new();
+    for path in paths {
+        if path.trim().is_empty() {
+            continue;
+        }
+        let runtime_path = normalize_runtime_source_path(context, path);
+        let Some(expected_total) = total_by_path.get(&runtime_path).copied() else {
+            continue;
+        };
+        if is_partial_download_file(Path::new(&runtime_path), expected_total) {
+            partial.push(path.clone());
+        }
+    }
+    partial
 }
 
 pub(super) fn resolve_reprocess_source_paths(
@@ -1068,7 +1146,7 @@ pub(super) async fn handle_repost_missing_assets(
     };
     let source_paths =
         source_paths_override.unwrap_or_else(|| extract_source_paths_from_task(detail));
-    let missing_sources = collect_missing_source_paths(&source_paths);
+    let missing_sources = collect_unready_source_paths(context, task_id, &source_paths);
     append_log(
     &state.app_log_path,
     &format!(
@@ -1222,7 +1300,7 @@ pub async fn submission_repost_transcode(
         )
         .await;
     }
-    let missing_sources = collect_missing_source_files(&detail.source_videos);
+    let missing_sources = collect_missing_source_files(&context, &task_id, &detail.source_videos);
     if !missing_sources.is_empty() {
         return handle_full_reprocess_missing_sources(
             &state,
@@ -1956,6 +2034,77 @@ pub(super) fn ensure_remote_restore_relation(
     .map_err(|err| err.to_string())
 }
 
+/// 为一批缺失的合并视频批量创建网盘下载任务。
+///
+/// 必须批量：原来的调用点是「遇到第一个缺失就建任务并 return」，
+/// 多个合并视频同时缺失时只会建一个，其余要等下一轮续跑才被发现；
+/// 而续跑又因为「已建任务数 == 完成数」误判为「全部就绪」，直接卡死。
+///
+/// `sources_ready` 为真时还要先重置工作流，让它进入等待下载状态，
+/// 下载完成后由 `resume_reprocess_after_baidu_restore` 自动续跑。
+///
+/// 返回：(已排队的数量, 无法自动恢复的显示名列表)。
+pub(super) async fn queue_restore_for_missing_merged(
+    context: &SubmissionContext,
+    app_log_path: &PathBuf,
+    workflow_config: &serde_json::Value,
+    task_id: &str,
+    integrate_current_bvid: bool,
+    merged_videos: &[&MergedVideoRecord],
+) -> Result<(usize, Vec<String>), String> {
+    let workflow_type = if integrate_current_bvid {
+        "VIDEO_UPDATE"
+    } else {
+        "VIDEO_SUBMISSION"
+    };
+    let base_dir = resolve_submission_base_dir(context, task_id);
+    let mut queued = 0usize;
+    let mut blocked = Vec::new();
+    for merged in merged_videos {
+        let path = merged.video_path.clone().unwrap_or_default();
+        if !path.trim().is_empty() && PathBuf::from(&path).exists() {
+            continue;
+        }
+        match try_restore_merged_from_baidu(context, app_log_path, merged, &base_dir).await? {
+            BaiduRestoreResult::Ready(restored) => {
+                append_log(
+                    app_log_path,
+                    &format!(
+                        "submission_merged_restored_inline merged_id={} path={}",
+                        merged.id,
+                        restored.to_string_lossy()
+                    ),
+                );
+            }
+            BaiduRestoreResult::Queued => {
+                queued += 1;
+                append_log(
+                    app_log_path,
+                    &format!(
+                        "submission_merged_restore_queued merged_id={} name={}",
+                        merged.id,
+                        merged_display_name(merged)
+                    ),
+                );
+            }
+            BaiduRestoreResult::NotBound => {
+                blocked.push(merged_display_name(merged));
+            }
+        }
+    }
+    if queued > 0 {
+        prepare_workflow_for_baidu_restore(
+            context,
+            app_log_path,
+            task_id,
+            workflow_config,
+            workflow_type,
+            !integrate_current_bvid,
+        )?;
+    }
+    Ok((queued, blocked))
+}
+
 pub(super) async fn try_restore_merged_from_baidu(
     context: &SubmissionContext,
     app_log_path: &PathBuf,
@@ -2478,12 +2627,11 @@ pub(super) async fn resume_resegment_after_restore(
             if merged_videos.is_empty() {
                 return Err("未找到合并视频".to_string());
             }
-            let old_merged_ids = merged_videos
-                .iter()
-                .map(|record| record.id)
-                .collect::<Vec<_>>();
-            let merge_all_sources = collect_sources_for_merge_all(context, task_id, &merged_videos);
-            let mut merge_inputs = Vec::with_capacity(merged_videos.len());
+            // 保留 (合并视频id, 路径, 应切段数)：每个合并视频各自分段，
+            // 而不是先把它们拼成一个再切——拼后再按固定时长切会切断原来的
+            // 分P边界，分P结构就和已投稿的对不上了。
+            let mut merge_inputs: Vec<(i64, PathBuf, usize)> =
+                Vec::with_capacity(merged_videos.len());
             for merged in &mut merged_videos {
                 let mut path = merged.video_path.clone().unwrap_or_default();
                 if path.trim().is_empty() || !PathBuf::from(&path).exists() {
@@ -2509,27 +2657,14 @@ pub(super) async fn resume_resegment_after_restore(
                 if !path_buf.exists() {
                     return Err(format!("{} 合并视频不存在", merged_display_name(merged)));
                 }
-                merge_inputs.push(path_buf);
+                let part_count = resolve_merged_part_count(context, task_id, merged.id)?;
+                merge_inputs.push((merged.id, path_buf, part_count));
             }
             update_segmenting(false)?;
-            let merge_workflow_dir = if started_from_terminal {
-                base_dir.clone()
-            } else {
-                output_dir
-                    .parent()
-                    .map(|path| path.to_path_buf())
-                    .unwrap_or_else(|| base_dir.clone())
-            };
-            let merge_output =
-                build_merge_output_path_for_task_id(context, &merge_workflow_dir, task_id)?;
             let context_clone = context.clone();
             let task_id_clone = task_id.to_string();
             let output_dir_clone = output_dir.clone();
-            let merge_output_for_merge = merge_output.clone();
-            let merge_output_for_segment = merge_output.clone();
-            let merge_output_for_save = merge_output.clone();
             let app_log_path = app_log_path.to_path_buf();
-            let old_merged_ids_clone = old_merged_ids.clone();
             tauri::async_runtime::spawn(async move {
                 let _ = update_workflow_status(
                     &context_clone,
@@ -2538,37 +2673,43 @@ pub(super) async fn resume_resegment_after_restore(
                     Some("SEGMENTING"),
                     70.0,
                 );
-                if !run_reprocess_merge(
-                    &context_clone,
-                    &task_id_clone,
-                    merge_inputs.clone(),
-                    merge_output_for_merge,
-                    app_log_path.as_ref(),
-                    "重新分段",
-                    "submission_resegment_merge_fail",
-                )
-                .await
-                {
-                    return;
-                }
-                let merge_output_for_segment_clone = merge_output_for_segment.clone();
-                let segment_outputs = match tauri::async_runtime::spawn_blocking(move || {
-                    segment_file_with_options(
-                        &merge_output_for_segment_clone,
-                        &output_dir_clone,
-                        segment_seconds,
-                        false,
-                        false,
-                    )
-                })
-                .await
-                {
-                    Ok(result) => result,
-                    Err(_) => Err("Failed to segment video".to_string()),
-                };
-                match segment_outputs {
-                    Ok(outputs) => {
-                        if outputs.is_empty() {
+                // 每个合并视频各自分段，不做「先拼接成一个再切」：
+                // 拼接后按固定时长切会切断原有分P边界，分P结构就对不上了。
+                // 段数优先取 part_count（绑定关系），缺失时回退到固定时长切。
+                let mut planned: Vec<(i64, Vec<PathBuf>)> = Vec::with_capacity(merge_inputs.len());
+                for (merged_id, path, part_count) in merge_inputs.clone() {
+                    let path_for_segment = path.clone();
+                    // 每个合并视频用独立子目录：文件都叫 part_000.mp4，
+                    // 共用目录会互相覆盖，且 ffmpeg 遇到已存在文件时不覆盖却返回成功。
+                    let out_dir = output_dir_clone.join(format!("merged_{}", merged_id));
+                    let seg_seconds = segment_seconds;
+                    let outputs = match tauri::async_runtime::spawn_blocking(move || {
+                        if part_count > 0 {
+                            crate::processing::segment_file_into_parts(
+                                &path_for_segment,
+                                &out_dir,
+                                part_count,
+                                false,
+                                false,
+                            )
+                        } else {
+                            segment_file_with_options(
+                                &path_for_segment,
+                                &out_dir,
+                                seg_seconds,
+                                false,
+                                false,
+                            )
+                        }
+                    })
+                    .await
+                    {
+                        Ok(result) => result,
+                        Err(_) => Err("Failed to segment video".to_string()),
+                    };
+                    let outputs = match outputs {
+                        Ok(list) if !list.is_empty() => list,
+                        Ok(_) => {
                             let _ = mark_submission_failure(
                                 &context_clone,
                                 &task_id_clone,
@@ -2578,138 +2719,83 @@ pub(super) async fn resume_resegment_after_restore(
                             append_log(
                                 app_log_path.as_ref(),
                                 &format!(
-                                    "submission_resegment_empty_outputs task_id={}",
-                                    task_id_clone
+                                    "submission_resegment_empty_outputs task_id={} merged_id={}",
+                                    task_id_clone, merged_id
                                 ),
                             );
                             return;
                         }
-                        let merged_id = match save_merged_video(
-                            &context_clone,
-                            &task_id_clone,
-                            &merge_output_for_save,
-                        ) {
-                            Ok(merged_id) => merged_id,
-                            Err(err) => {
-                                let _ = mark_submission_failure(
-                                    &context_clone,
-                                    &task_id_clone,
-                                    Some("SEGMENTING"),
-                                    &format!("重新分段保存合并视频失败: {}", err),
-                                );
-                                append_log(
-                                    app_log_path.as_ref(),
-                                    &format!(
-                                        "submission_resegment_save_fail task_id={} err={}",
-                                        task_id_clone, err
-                                    ),
-                                );
-                                return;
-                            }
-                        };
-                        if let Err(err) = save_merged_source_bindings(
-                            &context_clone,
-                            &task_id_clone,
-                            merged_id,
-                            &merge_all_sources,
-                        ) {
-                            append_log(
-                                app_log_path.as_ref(),
-                                &format!(
-                  "submission_resegment_bind_sources_fail task_id={} merged_id={} err={}",
-                  task_id_clone, merged_id, err
-                ),
-                            );
-                        }
-                        if let Err(err) = save_output_segments(
-                            &context_clone,
-                            &task_id_clone,
-                            &outputs,
-                            Some(merged_id),
-                            segment_prefix.as_deref(),
-                        ) {
+                        Err(err) => {
                             let _ = mark_submission_failure(
                                 &context_clone,
                                 &task_id_clone,
                                 Some("SEGMENTING"),
-                                &format!("重新分段保存分段失败: {}", err),
+                                &format!("重新分段失败: {}", err),
                             );
                             append_log(
                                 app_log_path.as_ref(),
                                 &format!(
-                                    "submission_resegment_save_fail task_id={} err={}",
-                                    task_id_clone, err
+                                    "submission_resegment_segment_fail task_id={} merged_id={} err={}",
+                                    task_id_clone, merged_id, err
                                 ),
                             );
                             return;
                         }
-                        let stale_merged_ids = old_merged_ids_clone
-                            .iter()
-                            .copied()
-                            .filter(|id| *id != merged_id)
-                            .collect::<Vec<_>>();
-                        if let Err(err) = delete_merged_records_by_ids(
-                            &context_clone,
-                            &task_id_clone,
-                            &stale_merged_ids,
-                        ) {
-                            let _ = mark_submission_failure(
-                                &context_clone,
-                                &task_id_clone,
-                                Some("SEGMENTING"),
-                                &format!("重新分段清理旧合并记录失败: {}", err),
-                            );
-                            append_log(
-                                app_log_path.as_ref(),
-                                &format!(
-                                    "submission_resegment_cleanup_fail task_id={} err={}",
-                                    task_id_clone, err
-                                ),
-                            );
-                            return;
-                        }
-                        if !integrate_current_bvid {
-                            if let Err(err) =
-                                reset_segments_for_new_bvid(&context_clone, &task_id_clone)
-                            {
-                                let _ = mark_submission_failure(
-                                    &context_clone,
-                                    &task_id_clone,
-                                    Some("SEGMENTING"),
-                                    &format!("重新分段重置分段元数据失败: {}", err),
-                                );
-                                append_log(
-                                    app_log_path.as_ref(),
-                                    &format!(
-                    "submission_resegment_reset_segments_fail task_id={} err={}",
-                    task_id_clone, err
-                  ),
-                                );
-                                return;
-                            }
-                        }
-                        finalize_reprocess_success(
-                            &context_clone,
-                            &task_id_clone,
-                            "submission_resegment_ok",
-                        );
-                    }
-                    Err(err) => {
+                    };
+                    planned.push((merged_id, outputs));
+                }
+                // 先全部切完再统一落库：任一合并视频切失败时，
+                // 不会留下「一部分已替换、一部分还是旧行」的不一致状态。
+                for (merged_id, outputs) in planned {
+                    if let Err(err) = replace_segments_for_merged(
+                        &context_clone,
+                        &task_id_clone,
+                        merged_id,
+                        &outputs,
+                        segment_prefix.as_deref(),
+                    ) {
                         let _ = mark_submission_failure(
                             &context_clone,
                             &task_id_clone,
                             Some("SEGMENTING"),
-                            &format!("重新分段失败: {}", err),
+                            &format!("重新分段保存分段失败: {}", err),
                         );
                         append_log(
                             app_log_path.as_ref(),
                             &format!(
-                                "submission_resegment_segment_fail task_id={} err={}",
-                                task_id_clone, err
+                                "submission_resegment_save_fail task_id={} merged_id={} err={}",
+                                task_id_clone, merged_id, err
                             ),
                         );
+                        return;
+                    }
+                    // 落库成功后再记分P数，避免元数据领先于实际分段
+                    let _ = record_merged_part_count(
+                        &context_clone,
+                        &task_id_clone,
+                        merged_id,
+                        outputs.len(),
+                    );
+                }
+                if !integrate_current_bvid {
+                    if let Err(err) = reset_segments_for_new_bvid(&context_clone, &task_id_clone) {
+                        let _ = mark_submission_failure(
+                            &context_clone,
+                            &task_id_clone,
+                            Some("SEGMENTING"),
+                            &format!("重新分段重置分段元数据失败: {}", err),
+                        );
+                        append_log(
+                            app_log_path.as_ref(),
+                            &format!(
+                    "submission_resegment_reset_segments_fail task_id={} err={}",
+                    task_id_clone, err
+                  ),
+                        );
+                        return;
                     }
                 }
+                finalize_reprocess_success(&context_clone, &task_id_clone, "submission_resegment_ok");
             });
         }
         ReprocessMode::Legacy | ReprocessMode::FullReprocess => {
@@ -3124,22 +3210,58 @@ pub(super) async fn resume_repost_after_restore(
             if merged_videos.is_empty() {
                 return Err("未找到合并视频".to_string());
             }
-            let merge_all_sources = collect_sources_for_merge_all(context, task_id, &merged_videos);
-            let mut merge_inputs = Vec::with_capacity(merged_videos.len());
+            // 续跑时若有合并视频仍缺失，要把剩下的全部补排队下载，
+            // 不能直接返回错误——原来的实现在这里 return Err 且不打日志，
+            // 任务就永久停在「分段中」，用户看不出卡在哪。
+            let missing: Vec<&MergedVideoRecord> = merged_videos
+                .iter()
+                .filter(|merged| {
+                    let path = merged.video_path.clone().unwrap_or_default();
+                    path.trim().is_empty() || !PathBuf::from(&path).exists()
+                })
+                .collect();
+            if !missing.is_empty() {
+                let config = load_latest_workflow_config(context, task_id)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(serde_json::json!({}));
+                let (queued, blocked) = queue_restore_for_missing_merged(
+                    context,
+                    app_log_path,
+                    &config,
+                    task_id,
+                    integrate_current_bvid,
+                    &missing,
+                )
+                .await?;
+                if !blocked.is_empty() {
+                    return Err(format!(
+                        "以下合并视频缺失且无法从网盘恢复：{}",
+                        blocked.join("、")
+                    ));
+                }
+                if queued > 0 {
+                    append_log(
+                        app_log_path,
+                        &format!(
+                            "submission_repost_restore_requeued task_id={} queued={}",
+                            task_id, queued
+                        ),
+                    );
+                    return Ok(());
+                }
+            }
+            // 每个合并视频各自分段：段数取 part_count（绑定过的分P数）
+            let mut merge_inputs: Vec<(i64, PathBuf, usize)> =
+                Vec::with_capacity(merged_videos.len());
             for merged in &merged_videos {
                 let path = merged.video_path.clone().unwrap_or_default();
-                if path.trim().is_empty() || !PathBuf::from(&path).exists() {
-                    return Err("合并视频缺失".to_string());
-                }
-                merge_inputs.push(PathBuf::from(path));
+                let part_count = resolve_merged_part_count(context, task_id, merged.id)?;
+                merge_inputs.push((merged.id, PathBuf::from(path), part_count));
             }
-            let merge_output = build_merge_output_path_for_task_id(context, &base_dir, task_id)?;
             let context_clone = context.clone();
             let task_id_clone = task_id.to_string();
             let output_dir_clone = output_dir.clone();
-            let merge_output_for_merge = merge_output.clone();
-            let merge_output_for_segment = merge_output.clone();
-            let merge_output_for_save = merge_output.clone();
             let app_log_path = app_log_path.to_path_buf();
             tauri::async_runtime::spawn(async move {
                 let _ = update_workflow_status(
@@ -3149,181 +3271,109 @@ pub(super) async fn resume_repost_after_restore(
                     Some("SEGMENTING"),
                     70.0,
                 );
-                if !run_reprocess_merge(
-                    &context_clone,
-                    &task_id_clone,
-                    merge_inputs.clone(),
-                    merge_output_for_merge,
-                    app_log_path.as_ref(),
-                    "重新投稿",
-                    "submission_repost_merge_fail",
-                )
-                .await
-                {
-                    return;
-                }
-                let segment_outputs = if should_segment {
-                    if enable_segmentation {
-                        let merge_output_for_segment_clone = merge_output_for_segment.clone();
-                        append_log(
-                            app_log_path.as_ref(),
-                            &format!(
-                                "submission_repost_segment_mode task_id={} mode={}",
-                                task_id_clone,
-                                if use_transcode_media {
-                                    "segment_transcode"
-                                } else {
-                                    "segment_copy"
-                                }
-                            ),
-                        );
-                        match tauri::async_runtime::spawn_blocking(move || {
-                            segment_file_with_options(
-                                &merge_output_for_segment_clone,
-                                &output_dir_clone,
-                                segment_seconds,
+                // 每个合并视频各自分段（先全部切完再统一落库），
+                // 不做「先拼接成一个再切」：拼接会切断原有分P边界。
+                let mut planned: Vec<(i64, Vec<PathBuf>)> = Vec::with_capacity(merge_inputs.len());
+                for (merged_id, path, part_count) in merge_inputs {
+                    // 独立子目录：文件都叫 part_000.mp4，共用会互相覆盖
+                    let seg_dir = output_dir_clone.join(format!("merged_{}", merged_id));
+                    let path_for_segment = path.clone();
+                    let seg_seconds = segment_seconds;
+                    let transcode = use_transcode_media;
+                    let outputs = match tauri::async_runtime::spawn_blocking(move || {
+                        if part_count > 0 {
+                            crate::processing::segment_file_into_parts(
+                                &path_for_segment,
+                                &seg_dir,
+                                part_count,
                                 false,
-                                use_transcode_media,
+                                transcode,
                             )
-                        })
-                        .await
-                        {
-                            Ok(result) => result,
-                            Err(_) => Err("Failed to segment video".to_string()),
+                        } else {
+                            segment_file_with_options(
+                                &path_for_segment,
+                                &seg_dir,
+                                seg_seconds,
+                                false,
+                                transcode,
+                            )
                         }
-                    } else {
-                        Ok(vec![merge_output_for_segment.clone()])
-                    }
-                } else {
-                    Ok(Vec::new())
-                };
-                match segment_outputs {
-                    Ok(outputs) => {
-                        if should_segment && outputs.is_empty() {
+                    })
+                    .await
+                    {
+                        Ok(result) => result,
+                        Err(_) => Err("Failed to segment video".to_string()),
+                    };
+                    match outputs {
+                        Ok(list) if !list.is_empty() => planned.push((merged_id, list)),
+                        Ok(_) => {
                             let _ = mark_submission_failure(
                                 &context_clone,
                                 &task_id_clone,
                                 Some("SEGMENTING"),
-                                "重新投稿未生成任何分段文件",
+                                &format!("合并视频 {} 未生成任何分段文件", merged_id),
                             );
                             append_log(
                                 app_log_path.as_ref(),
                                 &format!(
-                                    "submission_repost_empty_outputs task_id={}",
-                                    task_id_clone
+                                    "submission_repost_empty_outputs task_id={} merged_id={}",
+                                    task_id_clone, merged_id
                                 ),
                             );
                             return;
                         }
-                        if let Err(err) = context_clone.db.with_conn(|conn| {
-                            conn.execute(
-                                "DELETE FROM merged_video WHERE task_id = ?1",
-                                [&task_id_clone],
-                            )?;
-                            conn.execute(
-                                "DELETE FROM task_output_segment WHERE task_id = ?1",
-                                [&task_id_clone],
-                            )?;
-                            Ok(())
-                        }) {
+                        Err(err) => {
                             let _ = mark_submission_failure(
                                 &context_clone,
                                 &task_id_clone,
                                 Some("SEGMENTING"),
-                                &format!("重新投稿清理旧合并/分段记录失败: {}", err),
+                                &format!("重新投稿分段失败: {}", err),
                             );
                             append_log(
                                 app_log_path.as_ref(),
                                 &format!(
-                                    "submission_repost_cleanup_fail task_id={} err={}",
-                                    task_id_clone, err
+                                    "submission_repost_segment_fail task_id={} merged_id={} err={}",
+                                    task_id_clone, merged_id, err
                                 ),
                             );
                             return;
                         }
-                        let merged_id = match save_merged_video(
-                            &context_clone,
-                            &task_id_clone,
-                            &merge_output_for_save,
-                        ) {
-                            Ok(merged_id) => merged_id,
-                            Err(err) => {
-                                let _ = mark_submission_failure(
-                                    &context_clone,
-                                    &task_id_clone,
-                                    Some("SEGMENTING"),
-                                    &format!("重新投稿保存合并视频失败: {}", err),
-                                );
-                                append_log(
-                                    app_log_path.as_ref(),
-                                    &format!(
-                                        "submission_repost_save_fail task_id={} err={}",
-                                        task_id_clone, err
-                                    ),
-                                );
-                                return;
-                            }
-                        };
-                        if let Err(err) = save_merged_source_bindings(
-                            &context_clone,
-                            &task_id_clone,
-                            merged_id,
-                            &merge_all_sources,
-                        ) {
-                            append_log(
-                                app_log_path.as_ref(),
-                                &format!(
-                  "submission_repost_bind_sources_fail task_id={} merged_id={} err={}",
-                  task_id_clone, merged_id, err
-                ),
-                            );
-                        }
-                        if should_segment {
-                            if let Err(err) = save_output_segments(
-                                &context_clone,
-                                &task_id_clone,
-                                &outputs,
-                                Some(merged_id),
-                                segment_prefix.as_deref(),
-                            ) {
-                                let _ = mark_submission_failure(
-                                    &context_clone,
-                                    &task_id_clone,
-                                    Some("SEGMENTING"),
-                                    &format!("重新投稿保存分段失败: {}", err),
-                                );
-                                append_log(
-                                    app_log_path.as_ref(),
-                                    &format!(
-                                        "submission_repost_save_fail task_id={} err={}",
-                                        task_id_clone, err
-                                    ),
-                                );
-                                return;
-                            }
-                        }
-                        finalize_reprocess_success(
-                            &context_clone,
-                            &task_id_clone,
-                            "submission_repost_ok",
-                        );
                     }
-                    Err(err) => {
+                }
+                for (merged_id, outputs) in planned {
+                    if let Err(err) = replace_segments_for_merged(
+                        &context_clone,
+                        &task_id_clone,
+                        merged_id,
+                        &outputs,
+                        segment_prefix.as_deref(),
+                    ) {
                         let _ = mark_submission_failure(
                             &context_clone,
                             &task_id_clone,
                             Some("SEGMENTING"),
-                            &format!("重新投稿分段失败: {}", err),
+                            &format!("重新投稿保存分段失败: {}", err),
                         );
                         append_log(
                             app_log_path.as_ref(),
                             &format!(
-                                "submission_repost_segment_fail task_id={} err={}",
-                                task_id_clone, err
+                                "submission_repost_save_fail task_id={} merged_id={} err={}",
+                                task_id_clone, merged_id, err
                             ),
                         );
+                        return;
                     }
+                    let _ = record_merged_part_count(
+                        &context_clone,
+                        &task_id_clone,
+                        merged_id,
+                        outputs.len(),
+                    );
                 }
+                if !integrate_current_bvid {
+                    let _ = reset_segments_for_new_bvid(&context_clone, &task_id_clone);
+                }
+                finalize_reprocess_success(&context_clone, &task_id_clone, "submission_repost_ok");
             });
         }
         ReprocessMode::Legacy | ReprocessMode::FullReprocess => {
@@ -3404,9 +3454,13 @@ pub async fn resume_reprocess_after_baidu_restore(
     let (total, completed, failed) =
         load_remote_restore_stats(&context, &task_id).unwrap_or((0, 0, 0));
     if total == 0 {
-        return;
-    }
-    if failed > 0 || completed < total {
+        // 没有任何恢复任务时不能直接返回：可能是合并视频从未建过下载任务，
+        // 此时继续往下走，由具体流程检查文件是否齐全，缺什么补什么。
+        append_log(
+            app_log_path.as_ref(),
+            &format!("submission_baidu_restore_no_tasks task_id={}", task_id),
+        );
+    } else if failed > 0 || completed < total {
         let _ = update_submission_status(&context, &task_id, "PENDING");
         let _ = update_workflow_status(&context, &task_id, "VIDEO_DOWNLOADING", None, 0.0);
         let _ = update_remote_restore_status(&context, &task_id, "PENDING_DOWNLOAD");
@@ -3499,6 +3553,8 @@ pub(super) fn collect_retry_download_records_for_missing_sources(
                     cid: None,
                     content: None,
                     source_type: crate::commands::download::DOWNLOAD_SOURCE_BAIDU.to_string(),
+                    progress_total: 0,
+                    status: 0,
                 });
                 continue;
             }
@@ -3525,6 +3581,8 @@ pub(super) fn collect_retry_download_records_for_missing_sources(
                     cid: None,
                     content: None,
                     source_type: crate::commands::download::DOWNLOAD_SOURCE_DIRECT.to_string(),
+                    progress_total: 0,
+                    status: 0,
                 });
                 continue;
             }
@@ -3556,6 +3614,8 @@ pub(super) fn collect_retry_download_records_for_missing_sources(
                     cid: binding.remote_cid,
                     content: None,
                     source_type: "BILIBILI".to_string(),
+                    progress_total: 0,
+                    status: 0,
                 });
                 continue;
             }
@@ -4084,12 +4144,9 @@ pub async fn submission_resegment(
             )
             .await;
         }
-        let old_merged_ids = merged_videos
-            .iter()
-            .map(|record| record.id)
-            .collect::<Vec<_>>();
-        let merge_all_sources = collect_sources_for_merge_all(&context, &task_id, &merged_videos);
-        let mut merge_inputs = Vec::with_capacity(merged_videos.len());
+        // 每个合并视频各自分段：段数取 part_count（绑定过的分P数）
+        let mut merge_inputs: Vec<(i64, PathBuf, usize)> =
+            Vec::with_capacity(merged_videos.len());
         let mut fallback_to_source_download = false;
         for merged in &mut merged_videos {
             let mut path = merged.video_path.clone().unwrap_or_default();
@@ -4135,7 +4192,10 @@ pub async fn submission_resegment(
                 fallback_to_source_download = true;
                 break;
             }
-            merge_inputs.push(path_buf);
+            // 重新分段要按**新的分段时长**重切，不能用 part_count：
+            // 用户点「重新分段」并改了时长，就是想切成不同粒度（比如更碎），
+            // 沿用旧的 part_count 会把新参数完全忽略，切出来和原来一样。
+            merge_inputs.push((merged.id, path_buf, 0));
         }
         if fallback_to_source_download {
             return handle_repost_missing_assets(
@@ -4150,25 +4210,12 @@ pub async fn submission_resegment(
             )
             .await;
         }
-        let merge_workflow_dir = if started_from_terminal {
-            base_dir.clone()
-        } else {
-            output_dir
-                .parent()
-                .map(|path| path.to_path_buf())
-                .unwrap_or_else(|| base_dir.clone())
-        };
-        let merge_output = build_merge_output_path_for_task(&merge_workflow_dir, &detail.task);
         let context_clone = context.clone();
         let task_id_clone = task_id.clone();
         let output_dir_clone = output_dir.clone();
-        let merge_output_for_merge = merge_output.clone();
-        let merge_output_for_segment = merge_output.clone();
-        let merge_output_for_save = merge_output.clone();
         let segment_prefix = detail.task.segment_prefix.clone();
         let app_log_path = state.app_log_path.clone();
         let workflow_instance_id_clone = workflow_instance_id.clone();
-        let old_merged_ids_clone = old_merged_ids.clone();
         tauri::async_runtime::spawn(async move {
             let _ = update_workflow_status(
                 &context_clone,
@@ -4177,44 +4224,74 @@ pub async fn submission_resegment(
                 Some("SEGMENTING"),
                 70.0,
             );
-            if !run_reprocess_merge(
-                &context_clone,
-                &task_id_clone,
-                merge_inputs.clone(),
-                merge_output_for_merge,
-                app_log_path.as_ref(),
-                "重新分段",
-                "submission_resegment_merge_fail",
-            )
-            .await
-            {
-                return;
+            // 每个合并视频各自分段（先全部切完再统一落库），不做「先拼接成一个再切」：
+            // 拼接后按固定时长切会切断原有分P边界，与已投稿的分P结构对不上。
+            let mut planned: Vec<(i64, Vec<PathBuf>)> = Vec::with_capacity(merge_inputs.len());
+            for (merged_id, path, part_count) in merge_inputs {
+                // 独立子目录：文件都叫 part_000.mp4，共用会互相覆盖
+                let seg_dir = output_dir_clone.join(format!("merged_{}", merged_id));
+                let path_for_segment = path.clone();
+                let seg_seconds = segment_seconds;
+                let outputs = match tauri::async_runtime::spawn_blocking(move || {
+                    if part_count > 0 {
+                        crate::processing::segment_file_into_parts(
+                            &path_for_segment,
+                            &seg_dir,
+                            part_count,
+                            false,
+                            false,
+                        )
+                    } else {
+                        segment_file_with_options(
+                            &path_for_segment,
+                            &seg_dir,
+                            seg_seconds,
+                            false,
+                            false,
+                        )
+                    }
+                })
+                .await
+                {
+                    Ok(result) => result,
+                    Err(_) => Err("Failed to segment video".to_string()),
+                };
+                match outputs {
+                    Ok(list) if !list.is_empty() => planned.push((merged_id, list)),
+                    Ok(_) => {
+                        let _ = mark_submission_failure(
+                            &context_clone,
+                            &task_id_clone,
+                            Some("SEGMENTING"),
+                            &format!("合并视频 {} 未生成任何分段文件", merged_id),
+                        );
+                        append_log(
+                            app_log_path.as_ref(),
+                            &format!(
+                                "submission_resegment_empty_outputs task_id={} merged_id={}",
+                                task_id_clone, merged_id
+                            ),
+                        );
+                        return;
+                    }
+                    Err(err) => {
+                        let _ = mark_submission_failure(
+                            &context_clone,
+                            &task_id_clone,
+                            Some("SEGMENTING"),
+                            &format!("重新分段失败: {}", err),
+                        );
+                        append_log(
+                            app_log_path.as_ref(),
+                            &format!(
+                                "submission_resegment_segment_fail task_id={} merged_id={} err={}",
+                                task_id_clone, merged_id, err
+                            ),
+                        );
+                        return;
+                    }
+                }
             }
-            let still_latest_after_merge = ensure_workflow_instance_latest(
-                &context_clone,
-                &task_id_clone,
-                &workflow_instance_id_clone,
-                "RESEGMENT_MERGE_ALL_POST_MERGE",
-            )
-            .unwrap_or(false);
-            if !still_latest_after_merge {
-                return;
-            }
-            let merge_output_for_segment_clone = merge_output_for_segment.clone();
-            let segment_outputs = match tauri::async_runtime::spawn_blocking(move || {
-                segment_file_with_options(
-                    &merge_output_for_segment_clone,
-                    &output_dir_clone,
-                    segment_seconds,
-                    false,
-                    false,
-                )
-            })
-            .await
-            {
-                Ok(result) => result,
-                Err(_) => Err("Failed to segment video".to_string()),
-            };
             let still_latest_after_segment = ensure_workflow_instance_latest(
                 &context_clone,
                 &task_id_clone,
@@ -4225,150 +4302,40 @@ pub async fn submission_resegment(
             if !still_latest_after_segment {
                 return;
             }
-            match segment_outputs {
-                Ok(outputs) => {
-                    if outputs.is_empty() {
-                        let _ = mark_submission_failure(
-                            &context_clone,
-                            &task_id_clone,
-                            Some("SEGMENTING"),
-                            "重新分段未生成任何分段文件",
-                        );
-                        append_log(
-                            app_log_path.as_ref(),
-                            &format!(
-                                "submission_resegment_empty_outputs task_id={}",
-                                task_id_clone
-                            ),
-                        );
-                        return;
-                    }
-                    let merged_id = match save_merged_video(
-                        &context_clone,
-                        &task_id_clone,
-                        &merge_output_for_save,
-                    ) {
-                        Ok(merged_id) => merged_id,
-                        Err(err) => {
-                            let _ = mark_submission_failure(
-                                &context_clone,
-                                &task_id_clone,
-                                Some("SEGMENTING"),
-                                &format!("重新分段保存合并视频失败: {}", err),
-                            );
-                            append_log(
-                                app_log_path.as_ref(),
-                                &format!(
-                                    "submission_resegment_save_fail task_id={} err={}",
-                                    task_id_clone, err
-                                ),
-                            );
-                            return;
-                        }
-                    };
-                    if let Err(err) = save_merged_source_bindings(
-                        &context_clone,
-                        &task_id_clone,
-                        merged_id,
-                        &merge_all_sources,
-                    ) {
-                        append_log(
-                            app_log_path.as_ref(),
-                            &format!(
-                "submission_resegment_bind_sources_fail task_id={} merged_id={} err={}",
-                task_id_clone, merged_id, err
-              ),
-                        );
-                    }
-                    if let Err(err) = save_output_segments(
-                        &context_clone,
-                        &task_id_clone,
-                        &outputs,
-                        Some(merged_id),
-                        segment_prefix.as_deref(),
-                    ) {
-                        let _ = mark_submission_failure(
-                            &context_clone,
-                            &task_id_clone,
-                            Some("SEGMENTING"),
-                            &format!("重新分段保存分段失败: {}", err),
-                        );
-                        append_log(
-                            app_log_path.as_ref(),
-                            &format!(
-                                "submission_resegment_save_fail task_id={} err={}",
-                                task_id_clone, err
-                            ),
-                        );
-                        return;
-                    }
-                    let stale_merged_ids = old_merged_ids_clone
-                        .iter()
-                        .copied()
-                        .filter(|id| *id != merged_id)
-                        .collect::<Vec<_>>();
-                    if let Err(err) = delete_merged_records_by_ids(
-                        &context_clone,
-                        &task_id_clone,
-                        &stale_merged_ids,
-                    ) {
-                        let _ = mark_submission_failure(
-                            &context_clone,
-                            &task_id_clone,
-                            Some("SEGMENTING"),
-                            &format!("重新分段清理旧合并记录失败: {}", err),
-                        );
-                        append_log(
-                            app_log_path.as_ref(),
-                            &format!(
-                                "submission_resegment_cleanup_fail task_id={} err={}",
-                                task_id_clone, err
-                            ),
-                        );
-                        return;
-                    }
-                    if !integrate_current_bvid {
-                        if let Err(err) =
-                            reset_segments_for_new_bvid(&context_clone, &task_id_clone)
-                        {
-                            let _ = mark_submission_failure(
-                                &context_clone,
-                                &task_id_clone,
-                                Some("SEGMENTING"),
-                                &format!("重新分段重置分段元数据失败: {}", err),
-                            );
-                            append_log(
-                                app_log_path.as_ref(),
-                                &format!(
-                                    "submission_resegment_reset_segments_fail task_id={} err={}",
-                                    task_id_clone, err
-                                ),
-                            );
-                            return;
-                        }
-                    }
-                    finalize_reprocess_success(
-                        &context_clone,
-                        &task_id_clone,
-                        "submission_resegment_ok",
-                    );
-                }
-                Err(err) => {
+            for (merged_id, outputs) in planned {
+                if let Err(err) = replace_segments_for_merged(
+                    &context_clone,
+                    &task_id_clone,
+                    merged_id,
+                    &outputs,
+                    segment_prefix.as_deref(),
+                ) {
                     let _ = mark_submission_failure(
                         &context_clone,
                         &task_id_clone,
                         Some("SEGMENTING"),
-                        &format!("重新分段失败: {}", err),
+                        &format!("重新分段保存分段失败: {}", err),
                     );
                     append_log(
                         app_log_path.as_ref(),
                         &format!(
-                            "submission_resegment_segment_fail task_id={} err={}",
-                            task_id_clone, err
+                            "submission_resegment_save_fail task_id={} merged_id={} err={}",
+                            task_id_clone, merged_id, err
                         ),
                     );
+                    return;
                 }
+                let _ = record_merged_part_count(
+                    &context_clone,
+                    &task_id_clone,
+                    merged_id,
+                    outputs.len(),
+                );
             }
+            if !integrate_current_bvid {
+                let _ = reset_segments_for_new_bvid(&context_clone, &task_id_clone);
+            }
+            finalize_reprocess_success(&context_clone, &task_id_clone, "submission_resegment_ok");
         });
         return Ok(ApiResponse::success("重新分段已启动".to_string()));
     }
@@ -5203,6 +5170,60 @@ pub(super) async fn preupload_video(
     }
 }
 
+/// 取某个合并视频「应该切出多少个分P」。
+///
+/// 优先用 merged_video.part_count（独立元数据，删分段明细也不丢）；
+/// 没有时回退到「当前分段明细的行数」；两者都没有则返回 0，由调用方决定
+/// 用默认分段参数。
+pub(super) fn resolve_merged_part_count(
+    context: &SubmissionContext,
+    task_id: &str,
+    merged_id: i64,
+) -> Result<usize, String> {
+    let (stored, bound) = context
+        .db
+        .with_conn(|conn| {
+            let stored: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(part_count, 0) FROM merged_video WHERE task_id = ?1 AND id = ?2",
+                    (task_id, merged_id),
+                    |row| row.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+            let bound: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM task_output_segment WHERE task_id = ?1 AND merged_id = ?2",
+                (task_id, merged_id),
+                |row| row.get(0),
+            )?;
+            Ok((stored, bound))
+        })
+        .map_err(|err| err.to_string())?;
+    if stored > 0 {
+        return Ok(stored as usize);
+    }
+    Ok(bound.max(0) as usize)
+}
+
+/// 记录某个合并视频切出了多少个分P（供下次重新投稿保持分P数一致）。
+pub(super) fn record_merged_part_count(
+    context: &SubmissionContext,
+    task_id: &str,
+    merged_id: i64,
+    part_count: usize,
+) -> Result<(), String> {
+    context
+        .db
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE merged_video SET part_count = ?1, update_time = ?2 WHERE task_id = ?3 AND id = ?4",
+                (part_count as i64, now_rfc3339(), task_id, merged_id),
+            )?;
+            Ok(())
+        })
+        .map_err(|err| err.to_string())
+}
+
 pub(super) fn recreate_selected_merged_for_repost(
     context: &SubmissionContext,
     task_id: &str,
@@ -5309,31 +5330,3 @@ pub(super) fn build_resegment_workflow_config(config: Option<Value>, segment_dur
     config
 }
 
-/// 在阻塞线程池中合并重处理的输入文件；失败时标记任务失败并记录日志，返回 false。
-pub(super) async fn run_reprocess_merge(
-    context: &SubmissionContext,
-    task_id: &str,
-    inputs: Vec<PathBuf>,
-    output: PathBuf,
-    log_path: &Path,
-    failure_label: &str,
-    log_key: &str,
-) -> bool {
-    let err = match tauri::async_runtime::spawn_blocking(move || merge_files(&inputs, &output)).await
-    {
-        Ok(Ok(())) => return true,
-        Ok(Err(err)) => err,
-        Err(err) => err.to_string(),
-    };
-    let _ = mark_submission_failure(
-        context,
-        task_id,
-        Some("SEGMENTING"),
-        &format!("{}合并失败: {}", failure_label, err),
-    );
-    append_log(
-        log_path,
-        &format!("{} task_id={} err={}", log_key, task_id, err),
-    );
-    false
-}

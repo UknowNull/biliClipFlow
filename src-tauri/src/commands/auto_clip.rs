@@ -98,6 +98,33 @@ pub fn auto_clip_asr_download(state: State<'_, AppState>, app: tauri::AppHandle)
     ApiResponse::success("已开始下载".to_string())
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AsrCorrections {
+    /// 该主播配置的规则
+    pub rules: Vec<hl::corrections::Rule>,
+    /// 内置的通用规则（只读展示）
+    pub builtin: Vec<hl::corrections::Rule>,
+}
+
+/// 录播管理「转写纠错」：读取主播的纠错表
+#[tauri::command(async)]
+pub fn anchor_asr_corrections_get(state: State<'_, AppState>, room_id: String) -> ApiResponse<AsrCorrections> {
+    ApiResponse::success(AsrCorrections { rules: hl::corrections::room_rules(&state.db, room_id.trim()), builtin: hl::corrections::builtin() })
+}
+
+/// 保存主播的纠错表（整表覆盖），返回整理后的规则
+#[tauri::command(async)]
+pub fn anchor_asr_corrections_set(state: State<'_, AppState>, room_id: String, rules: Vec<hl::corrections::Rule>) -> ApiResponse<Vec<hl::corrections::Rule>> {
+    if room_id.trim().is_empty() {
+        return ApiResponse::error("主播无效");
+    }
+    match hl::corrections::save_room_rules(&state.db, room_id.trim(), rules, &now_rfc3339()) {
+        Ok(saved) => ApiResponse::success(saved),
+        Err(err) => ApiResponse::error(err),
+    }
+}
+
 #[tauri::command(async)]
 pub fn anchor_clip_profile_get(state: State<'_, AppState>, room_id: String) -> ApiResponse<String> {
     let value = state
