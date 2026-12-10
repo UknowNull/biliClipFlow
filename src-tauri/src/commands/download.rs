@@ -172,6 +172,7 @@ pub struct SubmissionVideoPart {
 pub struct SubmissionRequest {
     pub title: String,
     pub description: Option<String>,
+    pub cover_url: Option<String>,
     pub partition_id: i64,
     pub tags: Option<String>,
     pub topic_id: Option<i64>,
@@ -1540,9 +1541,14 @@ async fn handle_integration_download(
     } else {
       None
     };
+    let normalized_cover_url = submission
+      .cover_url
+      .as_deref()
+      .map(str::trim)
+      .filter(|value| !value.is_empty());
     conn.execute(
       "INSERT INTO submission_task (task_id, status, priority, priority_at, title, description, cover_url, partition_id, tags, topic_id, mission_id, activity_title, video_type, collection_id, collection_section_id, bvid, aid, created_at, updated_at, bilibili_uid, baidu_uid, segment_prefix, baidu_sync_enabled, baidu_sync_path, baidu_sync_filename) \
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, NULL, NULL, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, NULL, NULL, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
       params![
         &submission_id,
         if immediate_submit { "PENDING" } else { "PENDING_SUBMIT" },
@@ -1550,6 +1556,7 @@ async fn handle_integration_download(
         priority_at,
         submission.title,
         submission.description,
+        normalized_cover_url,
         submission.partition_id,
         submission.tags,
         submission.topic_id,

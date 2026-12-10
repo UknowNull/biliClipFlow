@@ -245,6 +245,8 @@ export default function SubmissionSection({
   const [pendingEditNeedRemote, setPendingEditNeedRemote] = useState(false);
   const [coverPreviewModalOpen, setCoverPreviewModalOpen] = useState(false);
   const [coverPreviewModalSrc, setCoverPreviewModalSrc] = useState("");
+  const [secondaryCoverImageUrl, setSecondaryCoverImageUrl] = useState("");
+  const [secondaryCoverOpen, setSecondaryCoverOpen] = useState(false);
   const [localCoverDataPreviewSrc, setLocalCoverDataPreviewSrc] = useState("");
   const [coverProxyPreviewSrc, setCoverProxyPreviewSrc] = useState("");
   const [submittingEdit, setSubmittingEdit] = useState(false);
@@ -3497,6 +3499,18 @@ export default function SubmissionSection({
         collectionTreeValue={collectionTreeValue}
         collections={collections}
         coverPreviewSrc={coverPreviewSrc}
+        coverUploading={coverUploading}
+        handleConfirmCoverCrop={handleConfirmCoverCrop}
+        secondaryCoverOpen={secondaryCoverOpen}
+        secondaryCoverImageUrl={secondaryCoverImageUrl}
+        onCloseSecondaryCover={() => {
+          setSecondaryCoverOpen(false);
+          setSecondaryCoverImageUrl("");
+        }}
+        onOpenSecondaryCover={(imgUrl = "") => {
+          setSecondaryCoverImageUrl(imgUrl);
+          setSecondaryCoverOpen(true);
+        }}
         currentUpProfile={currentUpProfile}
         defaultBaiduSyncPath={defaultBaiduSyncPath}
         draggingMergeGroupSource={draggingMergeGroupSource}
@@ -4212,6 +4226,15 @@ export default function SubmissionSection({
         onClose={handleCloseCoverCrop}
         onImageLoadError={handleCoverCropImageError}
         onConfirm={handleConfirmCoverCrop}
+        onSecondaryEdit={
+          isCreateView
+            ? ({ dataUrl }) => {
+                handleCloseCoverCrop();
+                setSecondaryCoverImageUrl(dataUrl);
+                setSecondaryCoverOpen(true);
+              }
+            : undefined
+        }
       />
       <BaiduSyncPathPicker
         open={syncPickerOpen}

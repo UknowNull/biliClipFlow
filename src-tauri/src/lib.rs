@@ -404,6 +404,7 @@ pub fn run() {
             commands::submission::submission_delete_merged_video,
             commands::submission::submission_upload_cover,
             commands::submission::submission_cover_local_preview,
+            commands::submission::submission_extract_video_frame,
             commands::submission::submission_edit_prepare,
             commands::submission::submission_edit_update_sources,
             commands::submission::submission_edit_add_segment,

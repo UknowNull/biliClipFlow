@@ -145,6 +145,245 @@ pub fn submission_cover_local_preview(
     Ok(ApiResponse::success(data_url))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubmissionExtractVideoFrameRequest {
+    pub file_path: Option<String>,
+    pub bvid: Option<String>,
+    pub cid: Option<i64>,
+    pub start_sec: Option<f64>,
+    pub end_sec: Option<f64>,
+    pub time: Option<f64>,
+    pub duration_hint: Option<f64>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubmissionExtractedFrame {
+    pub time: f64,
+    pub duration: f64,
+    pub data_url: String,
+}
+
+fn pick_random_frame_time(min_sec: f64, max_sec: f64) -> f64 {
+    static FRAME_NONCE: AtomicUsize = AtomicUsize::new(1);
+    let lo = min_sec.max(0.0);
+    let hi = max_sec.max(lo);
+    if (hi - lo) < 0.2 {
+        return lo;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64 ^ (d.as_secs().wrapping_mul(2654435761)))
+        .unwrap_or(13579);
+    let step = FRAME_NONCE.fetch_add(1, Ordering::Relaxed) as u64;
+    let mixed = nanos
+        .wrapping_add(step.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        .wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let ratio = ((mixed >> 11) as f64) / ((1u64 << 53) as f64);
+    ((lo + (hi - lo) * ratio) * 10.0).round() / 10.0
+}
+
+fn probe_local_video_duration(file_path: &str) -> Option<f64> {
+    let args = [
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "json",
+        file_path,
+    ]
+    .map(String::from);
+    let json = crate::ffmpeg::run_ffprobe_json(&args).ok()?;
+    json.get("format")
+        .and_then(|f| f.get("duration"))
+        .and_then(|v| v.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| v.as_f64()))
+        .filter(|d| d.is_finite() && *d > 0.0)
+}
+
+#[tauri::command]
+pub async fn submission_extract_video_frame(
+    state: State<'_, AppState>,
+    request: SubmissionExtractVideoFrameRequest,
+) -> Result<ApiResponse<SubmissionExtractedFrame>, String> {
+    let file_path = request.file_path.unwrap_or_default().trim().to_string();
+    let bvid = request.bvid.unwrap_or_default().trim().to_string();
+    let cid = request.cid.unwrap_or(0);
+    let start_sec = request.start_sec.filter(|v| v.is_finite() && *v >= 0.0);
+    let end_sec = request.end_sec.filter(|v| v.is_finite() && *v > 0.0);
+    let explicit_time = request.time.filter(|v| v.is_finite() && *v >= 0.0);
+    let duration_hint = request.duration_hint.filter(|v| v.is_finite() && *v > 0.0);
+
+    let has_local_file = !file_path.is_empty() && Path::new(&file_path).is_file();
+
+    // 若本地文件不存在但提供了 B 站 bvid + cid，尝试获取 mp4 播放直链供 ffmpeg 远程抽帧
+    let mut remote_stream_url: Option<String> = None;
+    let mut remote_duration: Option<f64> = None;
+    if !has_local_file && !bvid.is_empty() && cid > 0 {
+        let cookie_header = state
+            .db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT cookie_json FROM bilibili_auth ORDER BY updated_at DESC LIMIT 1",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+            })
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|v| {
+                v.as_object().map(|map| {
+                    map.iter()
+                        .filter_map(|(k, val)| val.as_str().map(|s| format!("{}={}", k, s)))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                })
+            })
+            .unwrap_or_default();
+
+        let api_url = format!(
+            "https://api.bilibili.com/x/player/playurl?bvid={}&cid={}&qn=64&fnval=1&platform=html5&high_quality=1",
+            bvid, cid
+        );
+        let client = Client::builder()
+            .timeout(Duration::from_secs(12))
+            .build()
+            .map_err(|e| format!("初始化网络客户端失败: {}", e))?;
+        let mut req = client
+            .get(&api_url)
+            .header(
+                USER_AGENT,
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            )
+            .header("Referer", "https://www.bilibili.com/");
+        if !cookie_header.is_empty() {
+            req = req.header("Cookie", cookie_header);
+        }
+        if let Ok(resp) = req.send().await {
+            if let Ok(body) = resp.json::<Value>().await {
+                let data = body.get("data");
+                remote_stream_url = data
+                    .and_then(|d| d.get("durl"))
+                    .and_then(|arr| arr.as_array())
+                    .and_then(|arr| arr.first())
+                    .and_then(|item| item.get("url"))
+                    .and_then(|u| u.as_str())
+                    .map(|s| s.to_string());
+                remote_duration = data
+                    .and_then(|d| d.get("timelength"))
+                    .and_then(|v| v.as_f64())
+                    .map(|ms| ms / 1000.0)
+                    .filter(|s| *s > 0.0);
+            }
+        }
+    }
+
+    if !has_local_file && remote_stream_url.is_none() {
+        return Ok(ApiResponse::error(
+            "请先选择可用的本地视频文件，或等待视频下载完成后再抽取视频帧",
+        ));
+    }
+
+    let result = tauri::async_runtime::spawn_blocking(move || -> Result<SubmissionExtractedFrame, String> {
+        let duration = if has_local_file {
+            probe_local_video_duration(&file_path)
+                .or(duration_hint)
+                .unwrap_or(60.0)
+        } else {
+            remote_duration.or(duration_hint).unwrap_or(60.0)
+        };
+
+        let range_lo = start_sec.unwrap_or((duration * 0.08).min(duration));
+        let range_hi = end_sec
+            .map(|e| e.min(duration))
+            .unwrap_or((duration * 0.92).max(range_lo));
+        let target_time = explicit_time
+            .map(|t| t.clamp(0.0, (duration - 0.1).max(0.0)))
+            .unwrap_or_else(|| pick_random_frame_time(range_lo, range_hi));
+
+        let temp_path = std::env::temp_dir().join(format!(
+            "bcf_sub_frame_{}.jpg",
+            uuid::Uuid::new_v4()
+        ));
+        let out = temp_path.to_string_lossy().to_string();
+        let seek = format!("{:.3}", target_time.max(0.0));
+
+        let args: Vec<String> = if has_local_file {
+            vec![
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-nostdin",
+                "-ss",
+                &seek,
+                "-i",
+                &file_path,
+                "-frames:v",
+                "1",
+                "-q:v",
+                "2",
+                &out,
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect()
+        } else {
+            let stream_url = remote_stream_url.as_deref().unwrap_or_default();
+            let headers = "Referer: https://www.bilibili.com/\r\nUser-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36\r\n";
+            vec![
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-nostdin",
+                "-headers",
+                headers,
+                "-ss",
+                &seek,
+                "-i",
+                stream_url,
+                "-frames:v",
+                "1",
+                "-q:v",
+                "2",
+                &out,
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect()
+        };
+
+        let run_res = crate::ffmpeg::run_ffmpeg(&args);
+        if let Err(err) = run_res {
+            let _ = fs::remove_file(&temp_path);
+            return Err(format!("抽取视频帧失败: {}", err));
+        }
+
+        let bytes = fs::read(&temp_path).map_err(|e| format!("读取抽取的视频帧失败: {}", e))?;
+        let _ = fs::remove_file(&temp_path);
+        if bytes.is_empty() {
+            return Err("抽取到的视频帧为空，请重试".to_string());
+        }
+        let data_url = format!("data:image/jpeg;base64,{}", STANDARD.encode(bytes));
+        Ok(SubmissionExtractedFrame {
+            time: target_time,
+            duration,
+            data_url,
+        })
+    })
+    .await
+    .map_err(|e| format!("后台抽帧任务异常: {}", e))?;
+
+    Ok(match result {
+        Ok(frame) => ApiResponse::success(frame),
+        Err(err) => ApiResponse::error(err),
+    })
+}
+
 #[tauri::command(async)]
 pub fn submission_edit_upload_status(
     state: State<'_, AppState>,

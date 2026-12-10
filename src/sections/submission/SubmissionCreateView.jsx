@@ -11,6 +11,7 @@ import { validateSourceVideos } from "../../lib/submissionEditDiff";
 import { invokeCommand } from "../../lib/tauri";
 import { showErrorDialog } from "../../lib/dialog";
 import LoadingButton from "../../components/LoadingButton";
+import VideoFrameCoverModal from "../../components/VideoFrameCoverModal";
 
 export default function SubmissionCreateView({
   addSource,
@@ -25,6 +26,11 @@ export default function SubmissionCreateView({
   collectionTreeValue,
   collections,
   coverPreviewSrc,
+  coverUploading,
+  secondaryCoverOpen,
+  secondaryCoverImageUrl,
+  onCloseSecondaryCover,
+  onOpenSecondaryCover,
   currentUpProfile,
   defaultBaiduSyncPath,
   draggingMergeGroupSource,
@@ -33,6 +39,7 @@ export default function SubmissionCreateView({
   estimatedSegments,
   handleChooseSourceRemotePart,
   handleClearCover,
+  handleConfirmCoverCrop,
   handleCollectionTreeChange,
   handleOpenSyncPicker,
   handlePartitionChange,
@@ -90,6 +97,45 @@ export default function SubmissionCreateView({
   workflowConfig,
 }) {
   const [createSubmitting, setCreateSubmitting] = useState(false);
+
+  // 可用于随机抽帧的已选视频列表（优先本地视频，也支持已绑定 BV + cid 的视频）
+  const frameCoverVideos = (sourceVideos || [])
+    .map((source, idx) => {
+      const filePath = String(source.sourceFilePath || "").trim();
+      const bvid = String(source.remoteBvid || "").trim();
+      const cid = Number(source.remoteCid || 0);
+      const isBaidu = String(source.sourceType || "").toUpperCase() === "BAIDU";
+      const hasLocal = !isBaidu && Boolean(filePath);
+      const hasBili = Boolean(bvid) && cid > 0;
+      if (!hasLocal && !hasBili) return null;
+      const startSec = source.startTime ? parseHmsToSeconds(source.startTime) : null;
+      const endSec = source.endTime ? parseHmsToSeconds(source.endTime) : null;
+      const label =
+        source.remotePartTitle ||
+        (filePath ? filePath.split(/[\\/]/).pop() : "") ||
+        bvid ||
+        `视频 #${idx + 1}`;
+      return {
+        id: source.localId || `src-${idx}`,
+        sourceTag: hasLocal ? "本地" : "B站",
+        label,
+        filePath: hasLocal ? filePath : "",
+        bvid: hasBili ? bvid : "",
+        cid: hasBili ? cid : 0,
+        startSec: Number.isFinite(startSec) && startSec >= 0 ? startSec : null,
+        endSec: Number.isFinite(endSec) && endSec > 0 ? endSec : null,
+      };
+    })
+    .filter(Boolean);
+
+  const handleOpenFrameCover = () => {
+    if (frameCoverVideos.length === 0) {
+      setMessage("请先在下方「源视频配置」中选择要投稿的视频，再从视频抽帧制作封面");
+      return;
+    }
+    setMessage("");
+    onOpenSecondaryCover?.("");
+  };
 
   const isReadOnly = isDetailView;
 
@@ -729,13 +775,31 @@ export default function SubmissionCreateView({
 	                    )}
 	                  </div>
 	                  <div className="flex flex-wrap gap-2">
+	                    {!isReadOnly ? (
+	                      <button
+	                        type="button"
+	                        className="rounded-full bg-[#1F5BD8] px-3 py-1 text-xs font-semibold text-white hover:bg-[#1F4FB8]"
+	                        onClick={handleOpenFrameCover}
+	                      >
+	                        从视频抽帧制作
+	                      </button>
+	                    ) : null}
 	                    <button
 	                      type="button"
 	                      className="rounded-full border border-black/10 bg-white px-3 py-1 text-xs font-semibold text-[var(--ink)]"
 	                      onClick={handleSelectCoverFile}
 	                    >
-	                      选择封面
+	                      本地图片裁剪
 	                    </button>
+	                    {!isReadOnly && coverPreviewSrc ? (
+	                      <button
+	                        type="button"
+	                        className="rounded-full border border-[#1F5BD8] bg-[#EEF3FF] px-3 py-1 text-xs font-semibold text-[#1F4FB8]"
+	                        onClick={() => onOpenSecondaryCover?.(coverPreviewSrc)}
+	                      >
+	                        当前封面二次创作
+	                      </button>
+	                    ) : null}
 	                    <button
 	                      type="button"
 	                      className="rounded-full border border-black/10 bg-white px-3 py-1 text-xs font-semibold text-[var(--ink)] disabled:opacity-60"
@@ -747,9 +811,23 @@ export default function SubmissionCreateView({
 	                  </div>
 	                </div>
 	                <div className="text-xs text-[var(--muted)]">
-	                  裁剪比例固定 16:10，建议最小尺寸 960x600
+	                  {frameCoverVideos.length > 0
+	                    ? `已选 ${frameCoverVideos.length} 个投稿视频，可切换源视频抽帧加字；本地图片裁剪也支持加字二次创作`
+	                    : "请先在下方选择投稿视频后抽帧制作封面，或选择本地图片裁剪后进行二次创作"}
 	                </div>
 	              </div>
+	              <VideoFrameCoverModal
+	                open={Boolean(secondaryCoverOpen)}
+	                videos={frameCoverVideos}
+	                initialImageUrl={secondaryCoverImageUrl}
+	                defaultText={taskForm.title}
+	                uploading={Boolean(coverUploading)}
+	                onClose={() => onCloseSecondaryCover?.()}
+	                onConfirm={async (payload) => {
+	                  await handleConfirmCoverCrop?.(payload);
+	                  onCloseSecondaryCover?.();
+	                }}
+	              />
 			          <div className="grid gap-2 lg:grid-cols-3">
             <div className="space-y-1">
               <div className="text-xs text-[var(--muted)]">

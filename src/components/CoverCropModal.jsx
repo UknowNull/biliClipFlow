@@ -43,6 +43,7 @@ export default function CoverCropModal({
   submitting = false,
   onClose,
   onConfirm,
+  onSecondaryEdit,
   onImageLoadError,
 }) {
   const imageRef = useRef(null);
@@ -227,21 +228,21 @@ export default function CoverCropModal({
     event.currentTarget.releasePointerCapture?.(event.pointerId);
   };
 
-  const handleConfirm = async () => {
+  const exportCroppedImage = () => {
     if (!frameSpec.ready || frameSpec.tooSmall) {
-      return;
+      return null;
     }
     const image = imageRef.current;
     if (!image) {
       setLocalError("未加载到封面图片，请重新选择");
-      return;
+      return null;
     }
 
     const width = frameSpec.width;
     const height = frameSpec.height;
     if (width < minWidth || height < minHeight) {
       setLocalError(`裁剪尺寸过小，至少 ${minWidth}x${minHeight}`);
-      return;
+      return null;
     }
 
     const exportCanvas = document.createElement("canvas");
@@ -250,7 +251,7 @@ export default function CoverCropModal({
     const ctx = exportCanvas.getContext("2d");
     if (!ctx) {
       setLocalError("封面裁剪失败，请重试");
-      return;
+      return null;
     }
 
     const cropX = Math.round(framePos.x);
@@ -268,11 +269,19 @@ export default function CoverCropModal({
     );
 
     const dataUrl = exportCanvas.toDataURL("image/jpeg", 0.92);
-    await onConfirm({
-      dataUrl,
-      width,
-      height,
-    });
+    return { dataUrl, width, height };
+  };
+
+  const handleConfirm = async () => {
+    const cropped = exportCroppedImage();
+    if (!cropped) return;
+    await onConfirm(cropped);
+  };
+
+  const handleSecondaryEdit = () => {
+    const cropped = exportCroppedImage();
+    if (!cropped || typeof onSecondaryEdit !== "function") return;
+    onSecondaryEdit(cropped);
   };
 
   const frameStyle =
@@ -361,15 +370,27 @@ export default function CoverCropModal({
                 {localError}
               </div>
             ) : null}
-            <div className="flex justify-end gap-2">
+            <div className="flex flex-wrap justify-end gap-2">
               <button
+                type="button"
                 className="rounded-full border border-black/10 bg-white px-3 py-1 text-xs font-semibold text-[var(--ink)]"
                 onClick={onClose}
                 disabled={submitting}
               >
                 取消
               </button>
+              {typeof onSecondaryEdit === "function" ? (
+                <button
+                  type="button"
+                  className="rounded-full border border-[#1F5BD8] bg-[#EEF3FF] px-3 py-1 text-xs font-semibold text-[#1F4FB8] hover:bg-[#DCE6FB] disabled:cursor-not-allowed disabled:opacity-60"
+                  onClick={handleSecondaryEdit}
+                  disabled={!frameSpec.ready || frameSpec.tooSmall || submitting}
+                >
+                  裁剪并二次创作
+                </button>
+              ) : null}
               <button
+                type="button"
                 className="rounded-full bg-[var(--accent)] px-3 py-1 text-xs font-semibold text-white disabled:cursor-not-allowed disabled:opacity-60"
                 onClick={handleConfirm}
                 disabled={!frameSpec.ready || frameSpec.tooSmall || submitting}

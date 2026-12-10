@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { convertFileSrc } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import LoadingButton from "../components/LoadingButton";
 import { showErrorDialog } from "../lib/dialog";
@@ -7,6 +8,9 @@ import useAppDataChanged from "../lib/useAppDataChanged";
 import { formatDateTime, formatDuration, formatNumber, parseVideoInput } from "../lib/format";
 import BaiduSyncPathPicker from "../components/BaiduSyncPathPicker";
 import BaiduRemoteFilePicker from "../components/BaiduRemoteFilePicker";
+import CoverCropModal from "../components/CoverCropModal";
+import VideoFrameCoverModal from "../components/VideoFrameCoverModal";
+import useSubmissionCover from "../hooks/useSubmissionCover";
 
 const recordTabs = [
   { key: "pending", label: "待下载", status: 0 },
@@ -330,6 +334,8 @@ export default function DownloadSection({
   const [bilibiliAccounts, setBilibiliAccounts] = useState([]);
   const [selectedBilibiliUid, setSelectedBilibiliUid] = useState("");
   const [sourceVideos, setSourceVideos] = useState([]);
+  const [frameCoverOpen, setFrameCoverOpen] = useState(false);
+  const [frameCoverInitialImage, setFrameCoverInitialImage] = useState("");
 
   const [integrationEnabled, setIntegrationEnabled] = useState(false);
   const [segmentationEnabled, setSegmentationEnabled] = useState(true);
@@ -339,6 +345,9 @@ export default function DownloadSection({
   const [submissionConfig, setSubmissionConfig] = useState({
     title: "",
     description: "",
+    coverUrl: "",
+    coverLocalPath: "",
+    coverDataUrl: "",
     partitionId: "",
     videoType: "ORIGINAL",
     collectionId: "",
@@ -454,6 +463,70 @@ export default function DownloadSection({
     );
   const submitGroupedSourceIds = buildGroupedSourceIdSet(submitMergeItems);
   const normalizedActiveBilibiliUid = String(activeBilibiliUid || "").trim();
+
+  const {
+    coverAspectRatio,
+    coverMinWidth,
+    coverMinHeight,
+    coverCropOpen,
+    coverCropSourceUrl,
+    coverUploading,
+    coverPreviewUrl,
+    handleSelectCoverFile,
+    handleCloseCoverCrop,
+    handleCoverCropImageError,
+    handleConfirmCoverCrop,
+    handleClearCover,
+  } = useSubmissionCover({
+    openDialog,
+    convertFileSrc,
+    invokeCommand,
+    setTaskForm: setSubmissionConfig,
+    setMessage,
+  });
+
+  const downloadCoverPreviewSrc =
+    coverPreviewUrl || submissionConfig.coverDataUrl || submissionConfig.coverUrl || "";
+
+  // 可用于随机抽帧的已选投稿视频（支持已选的本地视频和 B 站视频分P）
+  const downloadFrameCoverVideos = useMemo(() => {
+    return (selectedPartsConfig || [])
+      .map((part, idx) => {
+        const srcType = String(part.sourceType || "BILIBILI").toUpperCase();
+        if (srcType === "BAIDU") return null;
+        const filePath = String(part.filePath || "").trim();
+        const rawKey = String(part.videoKey || "").trim();
+        const bvid = /^BV[0-9A-Za-z]+$/i.test(rawKey) ? rawKey : "";
+        const cid = Number(part.cid || 0);
+        const hasLocal = srcType === "LOCAL" && Boolean(filePath);
+        const hasBili = Boolean(bvid) && cid > 0;
+        if (!hasLocal && !hasBili) return null;
+        const sSec = part.startTime ? timeToSeconds(part.startTime) : null;
+        const eSec = part.endTime ? timeToSeconds(part.endTime) : null;
+        return {
+          id: part.key || `dl-src-${idx}`,
+          sourceTag: hasLocal ? "本地" : "B站",
+          label: part.title || part.videoTitle || bvid || `视频 #${idx + 1}`,
+          filePath: hasLocal ? filePath : "",
+          bvid: hasBili ? bvid : "",
+          cid: hasBili ? cid : 0,
+          startSec: Number.isFinite(sSec) && sSec >= 0 ? sSec : null,
+          endSec: Number.isFinite(eSec) && eSec > 0 ? eSec : null,
+          durationHint: Number(part.duration || 0) > 0 ? Number(part.duration) : null,
+        };
+      })
+      .filter(Boolean);
+  }, [selectedPartsConfig]);
+
+  const handleOpenDownloadFrameCover = () => {
+    if (downloadFrameCoverVideos.length === 0) {
+      setMessage("请先选择要投稿的视频（下载分P或本地视频），再从视频抽帧制作封面");
+      return;
+    }
+    setMessage("");
+    setFrameCoverInitialImage("");
+    setFrameCoverOpen(true);
+  };
 
   const extractCurrentAuthProfile = (auth) => {
     if (!auth?.loggedIn) {
@@ -2569,6 +2642,7 @@ export default function DownloadSection({
         submissionRequest: {
           title: submissionConfig.title,
           description: submissionConfig.description || null,
+          coverUrl: submissionConfig.coverUrl || null,
           partitionId: Number(submissionConfig.partitionId),
           tags: uniqueTags.join(","),
           topicId: submissionConfig.activityTopicId
@@ -3248,6 +3322,99 @@ export default function DownloadSection({
                         className="w-full"
                       />
                     </div>
+                    <div className="space-y-2 rounded-lg border border-[var(--split-color)] bg-white/70 p-3">
+                      <div className="text-xs text-[var(--desc-color)]">
+                        视频封面（可选 · 支持从已选视频随机抽帧加字或上传本地图片）
+                      </div>
+                      <div className="flex flex-wrap items-center gap-3">
+                        <div className="h-[96px] w-[170px] overflow-hidden rounded-lg border border-black/10 bg-black/5">
+                          {downloadCoverPreviewSrc ? (
+                            <img
+                              src={downloadCoverPreviewSrc}
+                              alt="封面预览"
+                              className="h-full w-full object-cover"
+                            />
+                          ) : (
+                            <div className="flex h-full items-center justify-center text-xs text-[var(--desc-color)]">
+                              暂无封面
+                            </div>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            className="rounded-full bg-[#1F5BD8] px-3 py-1 text-xs font-semibold text-white hover:bg-[#1F4FB8]"
+                            onClick={handleOpenDownloadFrameCover}
+                          >
+                            从视频抽帧制作
+                          </button>
+                          <button
+                            type="button"
+                            className="rounded-full border border-black/10 bg-white px-3 py-1 text-xs font-semibold text-[var(--ink)]"
+                            onClick={handleSelectCoverFile}
+                          >
+                            本地图片裁剪
+                          </button>
+                          {downloadCoverPreviewSrc ? (
+                            <button
+                              type="button"
+                              className="rounded-full border border-[#1F5BD8] bg-[#EEF3FF] px-3 py-1 text-xs font-semibold text-[#1F4FB8]"
+                              onClick={() => {
+                                setFrameCoverInitialImage(downloadCoverPreviewSrc);
+                                setFrameCoverOpen(true);
+                              }}
+                            >
+                              当前封面二次创作
+                            </button>
+                          ) : null}
+                          <button
+                            type="button"
+                            className="rounded-full border border-black/10 bg-white px-3 py-1 text-xs font-semibold text-[var(--ink)] disabled:opacity-60"
+                            onClick={handleClearCover}
+                            disabled={!downloadCoverPreviewSrc}
+                          >
+                            清空封面
+                          </button>
+                        </div>
+                      </div>
+                      <div className="text-xs text-[var(--desc-color)]">
+                        {downloadFrameCoverVideos.length > 0
+                          ? `已选 ${downloadFrameCoverVideos.length} 个投稿视频，可选择任意源视频抽帧加字；本地图片裁剪后也支持加字二次创作`
+                          : "请先选择投稿视频后抽帧制作封面，或选择本地图片裁剪后进行二次创作"}
+                      </div>
+                    </div>
+                    <VideoFrameCoverModal
+                      open={frameCoverOpen}
+                      videos={downloadFrameCoverVideos}
+                      initialImageUrl={frameCoverInitialImage}
+                      defaultText={submissionConfig.title}
+                      uploading={Boolean(coverUploading)}
+                      onClose={() => {
+                        setFrameCoverOpen(false);
+                        setFrameCoverInitialImage("");
+                      }}
+                      onConfirm={async (payload) => {
+                        await handleConfirmCoverCrop(payload);
+                        setFrameCoverOpen(false);
+                        setFrameCoverInitialImage("");
+                      }}
+                    />
+                    <CoverCropModal
+                      open={coverCropOpen}
+                      imageSrc={coverCropSourceUrl}
+                      aspectRatio={coverAspectRatio}
+                      minWidth={coverMinWidth}
+                      minHeight={coverMinHeight}
+                      submitting={coverUploading}
+                      onClose={handleCloseCoverCrop}
+                      onImageLoadError={handleCoverCropImageError}
+                      onConfirm={handleConfirmCoverCrop}
+                      onSecondaryEdit={({ dataUrl }) => {
+                        handleCloseCoverCrop();
+                        setFrameCoverInitialImage(dataUrl);
+                        setFrameCoverOpen(true);
+                      }}
+                    />
                     <div className="grid gap-2 lg:grid-cols-3">
                       <select
                         value={partitionSelectValue}
