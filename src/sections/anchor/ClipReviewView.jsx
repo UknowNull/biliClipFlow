@@ -5,6 +5,7 @@ import { invokeCommand } from "../../lib/tauri";
 import { SubtitleOverlay, SubtitleStylePanel, useSubtitleStyle } from "./SubtitleStyle";
 import { brief, clientLog } from "../../lib/clientLog";
 import CoverEditor from "./CoverEditor";
+import ClipTimeline from "./ClipTimeline";
 
 // 字幕上下文：片段前后各显示多少秒
 const PRE = 75;
@@ -146,6 +147,8 @@ export default function ClipReviewView({ anchor, session, onBack, onSubmitClip, 
   const [previewLoading, setPreviewLoading] = useState(false);
   const [videoError, setVideoError] = useState("");
   const [bounds, setBounds] = useState({});
+  const [undoStack, setUndoStack] = useState([]);
+  const [redoStack, setRedoStack] = useState([]);
   const [drafts, setDrafts] = useState({});
   const videoRef = useRef(null);
   const pendingSeek = useRef(null);
@@ -154,7 +157,7 @@ export default function ClipReviewView({ anchor, session, onBack, onSubmitClip, 
   const linesRef = useRef(null);
   const [scrubbing, setScrubbing] = useState(false);
   const [queueOpen, setQueueOpen] = useState(false);
-  const [sideTab, setSideTab] = useState("subs");
+  const [sideTab, setSideTab] = useState("meta");
   const [styleOpen, setStyleOpen] = useState(false);
   const [subStyle, setSubStyle] = useSubtitleStyle();
   const frameRef = useRef(null);
@@ -467,6 +470,8 @@ export default function ClipReviewView({ anchor, session, onBack, onSubmitClip, 
     const c = clips.find((x) => x.id === id);
     if (!c) return;
     setSelId(id);
+    setUndoStack([]);
+    setRedoStack([]);
     setT(boundsOf(c).s);
     const [from, to] = contextOf(c);
     loadPreview(from, to, boundsOf(c).s);
@@ -513,7 +518,14 @@ export default function ClipReviewView({ anchor, session, onBack, onSubmitClip, 
   };
   const playFrom = (time) => seek(time, true);
 
-  const setClipBounds = (patch) => {
+  const pushUndo = () => {
+    if (!clip) return;
+    const cur = boundsOf(clip);
+    setUndoStack((prev) => [...prev.slice(-29), { id: clip.id, s: cur.s, e: cur.e }]);
+    setRedoStack([]);
+  };
+
+  const setClipBounds = (patch, { recordUndo = true } = {}) => {
     if (!clip) return;
     const cur = boundsOf(clip);
     const next = { s: patch.s ?? cur.s, e: patch.e ?? cur.e };
@@ -521,8 +533,47 @@ export default function ClipReviewView({ anchor, session, onBack, onSubmitClip, 
       setMessage("片段太短，起点要早于终点至少 3 秒");
       return;
     }
+    if (recordUndo && (Math.abs(next.s - cur.s) >= 0.05 || Math.abs(next.e - cur.e) >= 0.05)) {
+      pushUndo();
+    }
     setMessage("");
     setBounds((prev) => ({ ...prev, [clip.id]: next }));
+  };
+
+  const undoBounds = () => {
+    if (!clip || !undoStack.length) return;
+    const last = undoStack[undoStack.length - 1];
+    if (last.id !== clip.id) return;
+    const cur = boundsOf(clip);
+    setUndoStack((prev) => prev.slice(0, -1));
+    setRedoStack((prev) => [...prev, { id: clip.id, s: cur.s, e: cur.e }]);
+    setBounds((prev) => ({ ...prev, [clip.id]: { s: last.s, e: last.e } }));
+    setMessage("");
+  };
+
+  const redoBounds = () => {
+    if (!clip || !redoStack.length) return;
+    const next = redoStack[redoStack.length - 1];
+    if (next.id !== clip.id) return;
+    const cur = boundsOf(clip);
+    setRedoStack((prev) => prev.slice(0, -1));
+    setUndoStack((prev) => [...prev, { id: clip.id, s: cur.s, e: cur.e }]);
+    setBounds((prev) => ({ ...prev, [clip.id]: { s: next.s, e: next.e } }));
+    setMessage("");
+  };
+
+  const scrubLive = (sec) => {
+    setScrubbing(true);
+    setT(sec);
+    const v = videoRef.current;
+    if (preview && sec >= preview.start && sec < preview.end - 0.1 && v && v.readyState > 0) {
+      v.currentTime = sec - preview.start;
+    }
+  };
+
+  const scrubEnd = (sec) => {
+    setScrubbing(false);
+    seek(sec, false);
   };
 
   // 已保存新边界、但切片文件还没按新边界重新剪辑的切片
@@ -627,7 +678,7 @@ export default function ClipReviewView({ anchor, session, onBack, onSubmitClip, 
     }
   };
 
-  // 快捷键：空格 播放，I / O 设起止，A 通过，X 淘汰，J / K 上下条（输入框内不触发）
+  // 快捷键：空格 播放，I / O 设起止，A 通过，X 淘汰，J / K 上下条，⌘Z / ⇧⌘Z 撤销重做（输入框内不触发）
   const keyActions = useRef({});
   keyActions.current = {
     " ": togglePlay,
@@ -638,10 +689,19 @@ export default function ClipReviewView({ anchor, session, onBack, onSubmitClip, 
     j: () => step(1),
     k: () => step(-1),
     l: () => setQueueOpen((v) => !v),
+    undo: undoBounds,
+    redo: redoBounds,
   };
   useEffect(() => {
     const handler = (ev) => {
-      if (ev.target.closest?.("input, textarea, select") || ev.metaKey || ev.ctrlKey || ev.altKey) return;
+      if (ev.target.closest?.("input, textarea, select") || ev.altKey) return;
+      if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "z") {
+        ev.preventDefault();
+        if (ev.shiftKey) keyActions.current.redo?.();
+        else keyActions.current.undo?.();
+        return;
+      }
+      if (ev.metaKey || ev.ctrlKey) return;
       const fn = keyActions.current[ev.key.toLowerCase()];
       if (!fn) return;
       ev.preventDefault();
@@ -740,63 +800,48 @@ export default function ClipReviewView({ anchor, session, onBack, onSubmitClip, 
   let zone0 = null;
 
   return (
-    <div className="space-y-3">
+    <div className="flex h-full min-h-0 flex-col gap-2.5 overflow-hidden">
 
-      <section className="rounded-2xl bg-white px-5 pb-3 pt-2.5 shadow-sm ring-1 ring-black/5">
-        <div className="flex flex-wrap items-center gap-3 text-xs text-[var(--muted)]">
-          <span className="font-semibold text-[var(--ink)]">整场时间轴</span>
-          <span className="flex items-center gap-1"><i className="inline-block h-2.5 w-2.5 rounded-sm bg-[#9DB5E8]" />每分钟弹幕人数</span>
-          <span className="flex items-center gap-1"><i className="inline-block h-2.5 w-2.5 rounded-sm bg-[#E8833A]" />高于中位数 2 倍</span>
-          <span className="flex items-center gap-1"><i className="inline-block h-2.5 w-2.5 rounded-sm bg-[#1F4FB8]" />切片（颜色越深分越高）</span>
-          <span className="flex items-center gap-1"><i className="inline-block h-2.5 w-2.5 rounded-sm bg-[#F2A900]" />当前切片</span>
+      {/* 紧凑型整场切片导航条（移除弹幕热度柱，释放垂直空间给视频与多轨时间轴） */}
+      <section className="flex flex-none items-center gap-3 rounded-xl bg-white px-4 py-2 shadow-sm ring-1 ring-black/5">
+        <span className="flex-none text-xs font-semibold text-[var(--ink)]">整场切片</span>
+        <span className="flex-none text-[10px] tabular-nums text-[var(--muted)]">00:00</span>
+        <div className="relative h-4 flex-1 rounded bg-black/[0.06]">
+          {clips.map((c) => (
+            <button
+              key={c.id}
+              title={`${hms(c.startOffset)} ${c.titles?.[0] || ""}`}
+              aria-label={`跳到切片 ${c.titles?.[0] || c.id}`}
+              onClick={() => select(c.id)}
+              className="absolute rounded-sm transition-transform hover:scale-y-125"
+              style={{
+                left: pct(c.startOffset),
+                width: `max(4px, ${pct(c.endOffset - c.startOffset)})`,
+                top: c.id === clip.id ? -1 : 3,
+                height: c.id === clip.id ? 18 : 10,
+                background: c.id === clip.id ? "#F2A900" : stateOf(c) === "reject" ? "#D5D8DF" : shade(c.score || 0),
+                border: c.id === clip.id ? "1.5px solid #16181D" : "none",
+              }}
+            />
+          ))}
         </div>
-        <div className="relative mt-1.5 h-[66px]">
-          <div className="absolute inset-x-0 top-0 flex h-10 items-end gap-px">
-            {ctx.heat.map((v, i) => (
-              <span key={i} className="min-w-px flex-1" style={{ height: `${Math.max(2, Math.round((40 * v) / heatMax))}px`, background: v >= hot ? "#E8833A" : "#9DB5E8" }} />
-            ))}
-          </div>
-          <div className="absolute inset-x-0 top-11 h-3 rounded bg-black/5">
-            {clips.map((c) => (
-              <button
-                key={c.id}
-                title={`${hms(c.startOffset)} ${c.titles?.[0] || ""}`}
-                aria-label={`跳到切片 ${c.titles?.[0] || c.id}`}
-                onClick={() => select(c.id)}
-                className="absolute rounded-sm"
-                style={{
-                  left: pct(c.startOffset),
-                  width: `max(3px, ${pct(c.endOffset - c.startOffset)})`,
-                  top: c.id === clip.id ? -3 : 2,
-                  height: c.id === clip.id ? 18 : 8,
-                  background: c.id === clip.id ? "#F2A900" : stateOf(c) === "reject" ? "#D5D8DF" : shade(c.score || 0),
-                  border: c.id === clip.id ? "2px solid #16181D" : "none",
-                }}
-              />
-            ))}
-          </div>
-          <div className="absolute inset-x-0 top-[60px] flex justify-between text-[10px] tabular-nums text-[var(--muted)]">
-            {[0, 0.2, 0.4, 0.6, 0.8, 1].map((r) => (
-              <span key={r}>{hms(sessionSecs * r).slice(0, 5)}</span>
-            ))}
-          </div>
-        </div>
+        <span className="flex-none text-[10px] tabular-nums text-[var(--muted)]">{hms(sessionSecs).slice(0, 5)}</span>
       </section>
 
-      {message ? <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800">{message}</div> : null}
+      {message ? <div className="flex-none rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 text-xs text-amber-800">{message}</div> : null}
 
-      <div className="relative flex items-start gap-3">
-        <aside className="flex w-14 flex-none flex-col items-stretch gap-1 overflow-hidden rounded-2xl bg-white py-2 shadow-sm ring-1 ring-black/5">
+      <div className="relative flex min-h-0 flex-1 items-stretch gap-3">
+        <aside className="flex h-full w-14 flex-none flex-col items-stretch gap-1 overflow-hidden rounded-2xl bg-white py-2 shadow-sm ring-1 ring-black/5">
           <button
             title="展开切片列表（L）"
             aria-label="展开切片列表"
             onClick={() => setQueueOpen((v) => !v)}
-            className={`mx-1.5 flex h-12 flex-col items-center justify-center rounded-lg text-[10px] ${queueOpen ? "bg-[#EEF3FF] text-[#1F4FB8]" : "text-[var(--muted)] hover:bg-black/[0.04]"}`}
+            className={`mx-1.5 flex h-12 flex-none flex-col items-center justify-center rounded-lg text-[10px] ${queueOpen ? "bg-[#EEF3FF] text-[#1F4FB8]" : "text-[var(--muted)] hover:bg-black/[0.04]"}`}
           >
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16" /></svg>
             列表
           </button>
-          <div className="flex max-h-[calc(100vh-240px)] flex-col gap-1 overflow-y-auto px-1.5">
+          <div className="flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto px-1.5">
             {visible.map((c, i) => {
               const st = stateOf(c);
               return (
@@ -815,7 +860,7 @@ export default function ClipReviewView({ anchor, session, onBack, onSubmitClip, 
           </div>
         </aside>
         {queueOpen ? (
-          <div className="absolute left-[68px] top-0 z-30 flex max-h-[calc(100vh-200px)] w-[340px] flex-col overflow-hidden rounded-2xl bg-white shadow-2xl ring-1 ring-black/10">
+          <div className="absolute bottom-0 left-[68px] top-0 z-30 flex w-[340px] flex-col overflow-hidden rounded-2xl bg-white shadow-2xl ring-1 ring-black/10">
             <div className="flex items-center justify-between border-b border-black/5 px-3 py-2">
               <span className="text-sm font-semibold text-[var(--ink)]">切片列表</span>
               <button className="text-xs text-[var(--muted)] hover:underline" onClick={() => setQueueOpen(false)}>
@@ -865,7 +910,7 @@ export default function ClipReviewView({ anchor, session, onBack, onSubmitClip, 
               ))}
             </div>
           </div>
-          <div ref={queueRef} className="relative max-h-[calc(100vh-260px)] overflow-y-auto">
+          <div ref={queueRef} className="relative min-h-0 flex-1 overflow-y-auto">
             {visible.length === 0 ? <div className="p-6 text-center text-xs text-[var(--muted)]">这一组没有切片</div> : null}
             {visible.map((c) => {
               const st = stateOf(c);
@@ -908,8 +953,8 @@ export default function ClipReviewView({ anchor, session, onBack, onSubmitClip, 
           </div>
         ) : null}
 
-        <main className="flex min-w-0 flex-[999_1_520px] flex-col gap-3">
-          <div ref={frameRef} className="relative flex aspect-video w-full flex-col justify-between overflow-hidden rounded-2xl bg-[#111318] text-[#C9CDD6]">
+        <main className="flex min-h-0 min-w-0 flex-[999_1_520px] flex-col gap-2.5">
+          <div ref={frameRef} className="relative flex min-h-[200px] flex-1 w-full flex-col justify-between overflow-hidden rounded-2xl bg-[#111318] text-[#C9CDD6]">
             {preview && !videoError ? (
               <video
                 ref={videoRef}
@@ -1043,130 +1088,63 @@ export default function ClipReviewView({ anchor, session, onBack, onSubmitClip, 
             </div>
           </div>
 
-          <div className="flex flex-col gap-2.5 rounded-2xl bg-white px-4 py-3 shadow-sm ring-1 ring-black/5">
-            <div className="flex flex-wrap items-center gap-2">
-              <button className="h-9 rounded-lg bg-[#16181D] px-3.5 text-sm text-white disabled:opacity-40" disabled={!!videoError} onClick={togglePlay}>
-                {playing ? "暂停" : "播放"}
-              </button>
-              <button className="h-9 rounded-lg border border-black/10 bg-white px-2.5 text-sm" onClick={() => seek(Math.max(cs, t - 5))}>−5 秒</button>
-              <button className="h-9 rounded-lg border border-black/10 bg-white px-2.5 text-sm" onClick={() => seek(Math.min(ce, t + 5))}>+5 秒</button>
-              <button className="h-9 rounded-lg border border-black/10 bg-white px-2.5 text-sm" onClick={() => playFrom(b.s)}>从起点播放</button>
-              <button className="h-9 rounded-lg border border-black/10 bg-white px-2.5 text-sm" onClick={() => playFrom(Math.max(b.s, b.e - 8))}>听结尾 8 秒</button>
-              <span className="flex-1" />
-              <span className="text-xs text-[var(--muted)]">
-                片段 <b className="tabular-nums text-[var(--ink)]">{hms(b.s)} – {hms(b.e)}</b>（{dur(b.e - b.s)}）
-              </span>
-              {changed ? <span className="rounded-md bg-[#FFF3E6] px-2 py-0.5 text-xs text-[#9A4A0C]">已调整，原始 {hms(clip.startOffset)} – {hms(clip.endOffset)}</span> : null}
-            </div>
-            <button
-              aria-label="点击定位播放位置"
-              className="relative block h-[58px] w-full rounded-lg bg-black/[0.04]"
-              onClick={(ev) => {
-                const r = ev.currentTarget.getBoundingClientRect();
-                seek(cs + Math.min(1, Math.max(0, (ev.clientX - r.left) / r.width)) * span);
-              }}
-            >
-              {lines.map((l, i) => (
-                <span key={i} className="absolute top-2 h-2.5 w-px" style={{ left: `${at(l.start)}%`, background: l.streamer ? "#5B6170" : "#B9BEC8" }} />
-              ))}
-              <span className="absolute top-5 h-[26px] rounded border border-dashed border-[#8A93A6]" style={{ left: `${at(clip.startOffset)}%`, width: `${at(clip.endOffset) - at(clip.startOffset)}%` }} />
-              <span className="absolute top-[22px] h-[22px] rounded-sm border-x-[3px] border-[#1F5BD8] bg-[#1F5BD8]/20" style={{ left: `${at(b.s)}%`, width: `${at(b.e) - at(b.s)}%` }} />
-              <span className="absolute bottom-1 top-1 w-0.5 bg-[#F2A900]" style={{ left: `${at(t)}%` }} />
-              <span className="absolute bottom-0.5 left-1.5 text-[10px] tabular-nums text-[var(--muted)]">{hms(cs)}</span>
-              <span className="absolute bottom-0.5 right-1.5 text-[10px] tabular-nums text-[var(--muted)]">{hms(ce)}</span>
-            </button>
-            <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
-              {[
-                ["起点", b.s, "s", starts],
-                ["终点", b.e, "e", ends],
-              ].map(([label, value, key, list]) => (
-                <div key={key} className="flex flex-wrap items-center gap-1.5 rounded-lg bg-black/[0.04] px-2.5 py-2">
-                  <span className="w-full text-xs text-[var(--muted)]">
-                    {label} <b className="tabular-nums text-[var(--ink)]">{hms(value)}</b>
-                  </span>
-                  <TimeInput value={value} onCommit={(v) => setClipBounds({ [key]: v })} />
-                  {[-1, 1].map((d) => (
-                    <button key={d} className="h-8 rounded-md border border-black/10 bg-white px-2 text-xs tabular-nums" onClick={() => setClipBounds({ [key]: Math.max(0, Math.round((value + d) * 10) / 10) })}>
-                      {d > 0 ? "+1 秒" : "−1 秒"}
-                    </button>
-                  ))}
-                  <button
-                    className="h-8 rounded-md border border-black/10 bg-white px-2.5 text-xs"
-                    onClick={() => {
-                      const v = list.filter((x) => x < value - 0.05).pop();
-                      if (v != null) setClipBounds({ [key]: v });
-                    }}
-                  >
-                    ← 前一句
-                  </button>
-                  <button
-                    className="h-8 rounded-md border border-black/10 bg-white px-2.5 text-xs"
-                    onClick={() => {
-                      const v = list.find((x) => x > value + 0.05);
-                      if (v != null) setClipBounds({ [key]: v });
-                    }}
-                  >
-                    后一句 →
-                  </button>
-                  <button className="h-8 rounded-md border border-black/10 bg-white px-2.5 text-xs" onClick={() => setClipBounds({ [key]: Math.round(t * 10) / 10 })}>
-                    设为播放位置（{key === "s" ? "I" : "O"}）
-                  </button>
-                </div>
-              ))}
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                className="h-[34px] rounded-lg border border-black/10 bg-white px-3 text-sm disabled:opacity-40"
-                disabled={!changed}
-                onClick={() =>
-                  setBounds((prev) => {
-                    const next = { ...prev };
-                    delete next[clip.id];
-                    return next;
-                  })
-                }
-              >
-                还原边界
-              </button>
-              <button className="h-[34px] rounded-lg bg-[#1F5BD8] px-4 text-sm font-semibold text-white disabled:opacity-40" disabled={!dirty} onClick={() => saveAll()}>
-                保存
-              </button>
-              <button
-                className="h-[34px] rounded-lg border border-[#1F5BD8] bg-white px-3 text-sm text-[#1F5BD8] disabled:opacity-40"
-                disabled={refining || dirty}
-                title="让 AI 结合本条前后的字幕重新选定起止（不满意当前边界时使用）"
-                onClick={refineOne}
-              >
-                {refining ? "AI 重提中…" : "AI 重提边界"}
-              </button>
-              <span className={`text-xs ${dirty || stale[clip.id] ? "text-[#9A4A0C]" : "text-[var(--muted)]"}`}>
-                {dirty
-                  ? "有未保存的改动"
-                  : stale[clip.id]
-                    ? "边界已保存，投稿时会按新边界重新生成"
-                    : status === "FAILED"
-                      ? "上次剪辑失败"
-                      : "投稿时按当前边界重新生成"}
-              </span>
-              <span className="flex-1" />
-              <button
-                className="h-[34px] rounded-lg border border-black/10 bg-white px-3 text-sm"
-                onClick={() => invokeCommand("anchor_open_record_file", { filePath: clip.filePath }).catch((err) => setMessage(err?.message || "打开失败"))}
-              >
-                打开切片
-              </button>
-              <button className="h-[34px] rounded-lg border border-red-200 bg-white px-3 text-sm text-red-600" onClick={removeClip}>
-                删除
-              </button>
-            </div>
-          </div>
+          <ClipTimeline
+            clip={clip}
+            b={b}
+            cs={cs}
+            ce={ce}
+            t={t}
+            playing={playing}
+            videoError={videoError}
+            lines={lines}
+            nowLine={nowLine}
+            starts={starts}
+            ends={ends}
+            evidence={evidence}
+            changed={changed}
+            dirty={dirty}
+            stale={Boolean(stale[clip.id])}
+            refining={refining}
+            status={status}
+            canUndo={undoStack.length > 0 && undoStack[undoStack.length - 1]?.id === clip.id}
+            canRedo={redoStack.length > 0 && redoStack[redoStack.length - 1]?.id === clip.id}
+            editing={editing}
+            TimeInput={TimeInput}
+            onTogglePlay={togglePlay}
+            onSeek={seek}
+            onPlayFrom={playFrom}
+            onScrubLive={scrubLive}
+            onScrubEnd={scrubEnd}
+            onSetBounds={setClipBounds}
+            onPushUndo={pushUndo}
+            onUndo={undoBounds}
+            onRedo={redoBounds}
+            onResetBounds={() => {
+              pushUndo();
+              setBounds((prev) => {
+                const next = { ...prev };
+                delete next[clip.id];
+                return next;
+              });
+            }}
+            onSave={() => saveAll()}
+            onRefineOne={refineOne}
+            onOpenFile={() => invokeCommand("anchor_open_record_file", { filePath: clip.filePath }).catch((err) => setMessage(err?.message || "打开失败"))}
+            onRemoveClip={removeClip}
+            onSetEditing={setEditing}
+            onToggleCue={toggleCue}
+            onSaveCueEdit={saveCueEdit}
+            onSetCueTime={setCueTime}
+            onStartInsert={startInsert}
+            onCommitInsert={commitInsert}
+            onDeleteCue={deleteCue}
+          />
 
         </main>
 
-        <aside className="flex min-w-0 max-w-[400px] flex-[1_1_320px] flex-col overflow-hidden rounded-2xl bg-white shadow-sm ring-1 ring-black/5">
-          <div className="flex gap-1 border-b border-black/5 p-2">
+        <aside className="flex h-full min-h-0 min-w-0 max-w-[400px] flex-[1_1_320px] flex-col overflow-hidden rounded-2xl bg-white shadow-sm ring-1 ring-black/5">
+          <div className="flex flex-none gap-1 border-b border-black/5 p-2">
             {[
-              ["subs", "字幕"],
               ["meta", "投稿信息"],
               ["cover", "封面"],
               ["score", "评分"],
@@ -1181,173 +1159,8 @@ export default function ClipReviewView({ anchor, session, onBack, onSubmitClip, 
               </button>
             ))}
           </div>
-          {sideTab === "subs" ? (
-          <>
-          <div className="flex flex-col gap-1 border-b border-black/5 px-3.5 py-3">
-            <div className="flex items-center gap-2">
-              <span className="text-[15px] font-semibold text-[var(--ink)]">字幕上下文</span>
-              <span className="text-xs text-[var(--muted)]">
-                片段前 {PRE} 秒 · 片段 · 片段后 {POST} 秒
-              </span>
-            </div>
-            <span className="text-xs text-[var(--muted)]">勾选的字幕就是切片内容：勾选片段外的句子会连同中间的句子一起加入；点文字视频跳到该句</span>
-          </div>
-          <div ref={linesRef} className="relative max-h-[calc(100vh-260px)] overflow-y-auto">
-            {lines.length === 0 ? <div className="p-6 text-center text-xs text-[var(--muted)]">没有字幕（这一场可能是按信号切的，或识别缓存已被清理）</div> : null}
-            {lines.map((l, i) => {
-              const zone = l.end <= b.s ? "before" : l.start >= b.e ? "after" : "in";
-              const divider = zone !== zone0;
-              zone0 = zone;
-              const now = nowLine === l;
-              const isEvidence = zone === "in" && evidence.some((e) => norm(l.text).includes(e));
-              return (
-                <div key={i} data-first={divider && zone === "in" ? "1" : "0"}>
-                  {divider ? (
-                    <div className={`px-3.5 py-1.5 text-[11px] font-semibold ${ZONE_STYLE[zone].divider}`}>
-                      {ZONE_STYLE[zone].label}
-                    </div>
-                  ) : null}
-                  <div
-                    data-now={now ? "1" : "0"}
-                    className={`group flex flex-col gap-1 border-b border-black/[0.04] px-3.5 py-2 ${now ? "bg-[#FFF6DB] text-[var(--ink)] shadow-[inset_4px_0_0_#F2A900]" : ZONE_STYLE[zone].row}`}
-                  >
-                    <span className="flex w-full items-start gap-2">
-                    <input
-                      type="checkbox"
-                      aria-label={zone === "in" ? "从切片中移除这句" : "把这句加入切片"}
-                      title={zone === "in" ? "取消勾选：从切片中移除这句（从较近的一端收缩）" : "勾选：把这句加入切片，中间的句子一并加入"}
-                      checked={zone === "in"}
-                      onChange={() => toggleCue(l)}
-                      className="mt-1 h-4 w-4 flex-none cursor-pointer accent-[#1F5BD8]"
-                    />
-                    <button
-                      className="flex min-w-0 flex-1 items-start gap-2 text-left text-[13px] leading-relaxed"
-                      title="单击跳到这句，双击修改字幕"
-                      onClick={() => seek(l.start)}
-                      onDoubleClick={() => setEditing({ key: l.key, text: l.text })}
-                    >
-                      <span className="w-[78px] flex-none pt-0.5 text-[10px] leading-tight tabular-nums text-[var(--muted)]">
-                        {srtTime(l.start)}
-                        <br />
-                        {srtTime(l.end)}
-                      </span>
-                      <span className={`mt-0.5 flex-none rounded px-1.5 py-px text-[11px] ${l.streamer ? "bg-[#EAF1FF] text-[#1F4FB8]" : "bg-black/5 text-[var(--muted)]"}`}>
-                        {l.streamer ? "主播" : "原片"}
-                      </span>
-                      <span className="min-w-0 flex-1">
-                        {editing?.key === l.key && !editing.mode ? <span className="text-[var(--muted)]">（修改中）</span> : l.text}
-                        {l.edited ? <span className="ml-1.5 rounded bg-[#EAF1FF] px-1.5 py-px text-[11px] text-[#1F4FB8]" title={`识别原文：${l.orig}`}>已改</span> : null}
-                        {isEvidence ? <span className="ml-1.5 rounded bg-[#FFF3E6] px-1.5 py-px text-[11px] text-[#9A4A0C]">证据</span> : null}
-                      </span>
-                    </button>
-                    </span>
-                    {editing?.key === l.key && editing.mode === "time" ? (
-                      <div className="flex flex-wrap items-center gap-1.5 pl-6 text-[11px] text-[var(--muted)]">
-                        {[
-                          ["开始", "start"],
-                          ["结束", "end"],
-                        ].map(([label, k]) => (
-                          <span key={k} className="flex items-center gap-1">
-                            {label}
-                            <TimeInput value={l[k]} onCommit={(v) => setCueTime(l, { [k]: v })} />
-                            {[-0.1, 0.1].map((d) => (
-                              <button key={d} className="h-[26px] rounded-md border border-black/10 bg-white px-1.5 text-[var(--ink)]" onClick={() => setCueTime(l, { [k]: l[k] + d })}>
-                                {d > 0 ? "+0.1" : "−0.1"}
-                              </button>
-                            ))}
-                          </span>
-                        ))}
-                        <button className="h-[26px] rounded-md border border-black/10 bg-white px-2.5 text-[var(--ink)]" onClick={() => setEditing(null)}>
-                          完成
-                        </button>
-                      </div>
-                    ) : null}
-                    {editing?.key === l.key && editing.mode === "insert" ? (
-                      <div className="flex flex-col gap-1.5 pl-6">
-                        <span className="text-[11px] text-[var(--muted)]">在这句{editing.where === "above" ? "上方" : "下方"}插入{editing.split ? "（与这句首尾相接，会把这句一分为二）" : ""}</span>
-                        <textarea
-                          autoFocus
-                          value={editing.text}
-                          placeholder="输入字幕，回车保存"
-                          onChange={(ev) => setEditing({ ...editing, text: ev.target.value })}
-                          onKeyDown={(ev) => {
-                            if (ev.key === "Escape") setEditing(null);
-                            if (ev.key === "Enter" && !ev.shiftKey) {
-                              ev.preventDefault();
-                              commitInsert();
-                            }
-                          }}
-                          className="min-h-[40px] w-full resize-y rounded-md border border-[#1F5BD8] bg-white px-2 py-1.5 text-[13px] leading-relaxed text-[var(--ink)]"
-                        />
-                        <span className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--muted)]">
-                          开始
-                          <TimeInput value={editing.start} onCommit={(v) => setEditing({ ...editing, start: v })} />
-                          结束
-                          <TimeInput value={editing.end} onCommit={(v) => setEditing({ ...editing, end: v })} />
-                          <button className="h-[26px] whitespace-nowrap rounded-md bg-[#1F5BD8] px-2.5 font-semibold text-white" onClick={commitInsert}>
-                            保存
-                          </button>
-                          <button className="h-[26px] whitespace-nowrap rounded-md border border-black/10 bg-white px-2.5 text-[var(--ink)]" onClick={() => setEditing(null)}>
-                            取消
-                          </button>
-                        </span>
-                      </div>
-                    ) : null}
-                    {editing?.key === l.key && !editing.mode ? (
-                      <div className="flex flex-col gap-1.5 pl-6">
-                        <textarea
-                          autoFocus
-                          value={editing.text}
-                          onChange={(ev) => setEditing({ key: l.key, text: ev.target.value })}
-                          onKeyDown={(ev) => {
-                            if (ev.key === "Escape") setEditing(null);
-                          }}
-                          className="min-h-[52px] w-full resize-y rounded-md border border-[#1F5BD8] bg-white px-2 py-1.5 text-[13px] leading-relaxed text-[var(--ink)]"
-                        />
-                        <span className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--muted)]">
-                          <button className="h-[26px] whitespace-nowrap rounded-md bg-[#1F5BD8] px-2.5 font-semibold text-white" onClick={() => saveCueEdit(l, editing.text)}>
-                            保存
-                          </button>
-                          <button className="h-[26px] whitespace-nowrap rounded-md border border-black/10 bg-white px-2.5 text-[var(--ink)]" onClick={() => setEditing(null)}>
-                            取消
-                          </button>
-                          {l.edited ? (
-                            <button className="h-[26px] whitespace-nowrap rounded-md border border-black/10 bg-white px-2.5 text-[var(--ink)]" onClick={() => saveCueEdit(l, null)}>
-                              恢复整句识别原文
-                            </button>
-                          ) : null}
-                          <span>Esc 取消</span>
-                        </span>
-                      </div>
-                    ) : null}
-                    <span className={`flex-wrap gap-1.5 pl-6 ${now && editing?.key !== l.key ? "flex" : "hidden group-hover:flex"}`}>
-                      <button className="h-[26px] whitespace-nowrap rounded-md border border-black/10 bg-white px-2.5 text-[11px] leading-none text-[var(--ink)]" onClick={() => startInsert(l, "above")}>
-                        ↑ 上方插入
-                      </button>
-                      <button className="h-[26px] whitespace-nowrap rounded-md border border-black/10 bg-white px-2.5 text-[11px] leading-none text-[var(--ink)]" onClick={() => startInsert(l, "below")}>
-                        ↓ 下方插入
-                      </button>
-                      <button className="h-[26px] whitespace-nowrap rounded-md border border-black/10 bg-white px-2.5 text-[11px] leading-none text-[var(--ink)]" onClick={() => setEditing({ key: l.key, mode: "time" })}>
-                        改时间
-                      </button>
-                      <button className="h-[26px] whitespace-nowrap rounded-md border border-[#E5B4AE] bg-white px-2.5 text-[11px] leading-none text-[#B42318]" onClick={() => deleteCue(l)}>
-                        删除
-                      </button>
-                      <button className="h-[26px] whitespace-nowrap rounded-md border border-black/10 bg-white px-2.5 text-[11px] leading-none text-[var(--ink)]" onClick={() => setClipBounds({ s: l.start })}>
-                        从这句开始
-                      </button>
-                      <button className="h-[26px] whitespace-nowrap rounded-md border border-black/10 bg-white px-2.5 text-[11px] leading-none text-[var(--ink)]" onClick={() => setClipBounds({ e: l.end })}>
-                        到这句结束
-                      </button>
-                    </span>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-          </>
-          ) : sideTab === "cover" ? (
-          <div className="max-h-[calc(100vh-240px)] overflow-y-auto px-3 py-3">
+          {sideTab === "cover" ? (
+          <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
             <CoverEditor
               anchor={anchor}
               clip={clip}
@@ -1356,7 +1169,7 @@ export default function ClipReviewView({ anchor, session, onBack, onSubmitClip, 
             />
           </div>
           ) : sideTab === "meta" ? (
-          <div className="flex max-h-[calc(100vh-240px)] flex-col gap-3 overflow-y-auto px-4 py-3.5">
+          <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-4 py-3.5">
 
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-[15px] font-semibold text-[var(--ink)]">投稿信息</span>
@@ -1396,7 +1209,7 @@ export default function ClipReviewView({ anchor, session, onBack, onSubmitClip, 
             </label>
           </div>
           ) : (
-          <div className="flex max-h-[calc(100vh-240px)] flex-col gap-4 overflow-y-auto px-4 py-3.5">
+          <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-4 py-3.5">
             <div className="flex flex-col gap-4">
               <div className="flex flex-col gap-1.5">
                 <span className="text-xs text-[var(--muted)]">
@@ -1428,21 +1241,21 @@ export default function ClipReviewView({ anchor, session, onBack, onSubmitClip, 
         </aside>
       </div>
 
-      <footer className="sticky bottom-0 z-40 flex flex-wrap items-center gap-2.5 rounded-2xl border border-black/5 bg-white/95 px-5 py-3 shadow-[0_-4px_12px_rgba(0,0,0,0.06)] backdrop-blur">
-        <button className="h-11 rounded-lg border border-black/10 bg-white px-3.5 text-sm" onClick={() => step(-1)}>上一条</button>
-        <button className="h-11 rounded-lg border border-black/10 bg-white px-3.5 text-sm" onClick={() => step(1)}>下一条</button>
+      <footer className="flex flex-none flex-wrap items-center gap-2 rounded-2xl border border-black/5 bg-white px-4 py-2 shadow-sm">
+        <button className="h-9 rounded-lg border border-black/10 bg-white px-3 text-sm" onClick={() => step(-1)}>上一条</button>
+        <button className="h-9 rounded-lg border border-black/10 bg-white px-3 text-sm" onClick={() => step(1)}>下一条</button>
         <span className="text-xs text-[var(--muted)]">
           第 {Math.max(0, visible.findIndex((c) => c.id === clip.id)) + 1} / {visible.length || clips.length} 条 · 当前：{STATE_LABEL[stateOf(clip)]}
         </span>
-        <span className="rounded-full bg-[#FFF3E6] px-2.5 py-1 text-xs text-[#9A4A0C]">待评阅 {counts.todo}</span>
-        <span className="rounded-full bg-[#E8F5EE] px-2.5 py-1 text-xs text-[#1F7A45]">已通过 {counts.pass}</span>
-        <span className="rounded-full bg-black/5 px-2.5 py-1 text-xs text-[var(--muted)]">已淘汰 {counts.reject}</span>
+        <span className="rounded-full bg-[#FFF3E6] px-2.5 py-0.5 text-xs text-[#9A4A0C]">待评阅 {counts.todo}</span>
+        <span className="rounded-full bg-[#E8F5EE] px-2.5 py-0.5 text-xs text-[#1F7A45]">已通过 {counts.pass}</span>
+        <span className="rounded-full bg-black/5 px-2.5 py-0.5 text-xs text-[var(--muted)]">已淘汰 {counts.reject}</span>
         <span className="flex-1" />
-        <span className="hidden text-xs text-[var(--muted)] lg:inline">空格 播放 · I / O 设起止 · A 通过 · X 淘汰 · J / K 下一条 / 上一条 · L 切片列表</span>
-        <button className="h-11 rounded-lg border border-[#E5B4AE] bg-white px-5 text-sm font-semibold text-[#B42318]" onClick={() => mark("DISCARD")}>淘汰</button>
-        <button className="h-11 rounded-lg bg-[#1F7A45] px-6 text-sm font-semibold text-white" onClick={() => mark("KEEP")}>通过</button>
+        <span className="hidden text-xs text-[var(--muted)] xl:inline">空格 播放 · I / O 设起止 · A 通过 · X 淘汰 · J / K 切换 · L 列表</span>
+        <button className="h-9 rounded-lg border border-[#E5B4AE] bg-white px-4 text-sm font-semibold text-[#B42318]" onClick={() => mark("DISCARD")}>淘汰</button>
+        <button className="h-9 rounded-lg bg-[#1F7A45] px-5 text-sm font-semibold text-white" onClick={() => mark("KEEP")}>通过</button>
         <button
-          className="h-11 rounded-lg border border-black/10 bg-white px-4 text-sm font-semibold text-[var(--ink)] disabled:opacity-40"
+          className="h-9 rounded-lg border border-black/10 bg-white px-3.5 text-sm font-semibold text-[var(--ink)] disabled:opacity-40"
           disabled={status !== "SUCCESS"}
           title={status !== "SUCCESS" ? "切片文件还没剪好" : "用现有投稿表单投稿这条切片"}
           onClick={async () => {
@@ -1455,7 +1268,7 @@ export default function ClipReviewView({ anchor, session, onBack, onSubmitClip, 
           投稿这条
         </button>
         <button
-          className="h-11 rounded-lg border border-black/10 bg-white px-4 text-sm text-[var(--ink)] hover:border-black/20"
+          className="h-9 rounded-lg border border-black/10 bg-white px-3.5 text-sm text-[var(--ink)] hover:border-black/20"
           title={dirty ? "有未保存的改动，返回后会丢失" : "返回录播管理"}
           onClick={async () => {
             if (dirty && !(await dialogConfirm("当前切片有未保存的改动，返回后会丢失。确定返回吗？", { title: "返回录播管理" }))) return;
