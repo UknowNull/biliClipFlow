@@ -541,6 +541,9 @@ export default function RecordManageView({ anchor, records, loading, error, onBa
                         <span className={`max-w-full truncate rounded-md px-2 py-0.5 text-xs ${chipClass}`} title={chipText}>
                           {chipText}
                         </span>
+                        {st === "done" && s.task.errorMessage ? (
+                          <span className="max-w-full truncate text-xs text-[#9A4A0C]" title={s.task.errorMessage}>{s.task.errorMessage}</span>
+                        ) : null}
                         {st === "done" && s.task.clipCount > 0 ? (
                           <span className="flex w-full items-center gap-1.5 text-xs text-[var(--muted)]">
                             <span className="h-1.5 flex-1 overflow-hidden rounded-full bg-black/5">

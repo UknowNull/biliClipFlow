@@ -358,6 +358,7 @@ export default function ClipTimeline({
   const origWidth = Math.max(6, (clip.endOffset - clip.startOffset) * pxPerSec);
   const curLeft = PAD_L + Math.max(0, b.s - cs) * pxPerSec;
   const curWidth = Math.max(24, (b.e - b.s) * pxPerSec);
+  const highlight = clip.signals?.highlightTime;
 
   const activeZone = activeCue ? (activeCue.end <= b.s ? "before" : activeCue.start >= b.e ? "after" : "in") : null;
 
@@ -377,6 +378,11 @@ export default function ClipTimeline({
         <button className="h-8 rounded-lg border border-black/10 bg-white px-2.5 text-xs hover:border-black/20" onClick={() => onPlayFrom(b.s)}>
           从起点播放
         </button>
+        {Number.isFinite(highlight) && highlight >= b.s && highlight < b.e ? (
+          <button className="h-8 rounded-lg border border-[#1F5BD8] bg-white px-2.5 text-xs text-[#1F5BD8] hover:bg-[#EEF3FF]" title={`看点 ${hms(highlight)}，提前 3 秒播放`} onClick={() => onPlayFrom(Math.max(b.s, highlight - 3))}>
+            看爆点
+          </button>
+        ) : null}
         <button className="h-8 rounded-lg border border-black/10 bg-white px-2.5 text-xs hover:border-black/20" onClick={() => onPlayFrom(Math.max(b.s, b.e - 8))}>
           听结尾 8 秒
         </button>

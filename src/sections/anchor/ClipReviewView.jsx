@@ -44,6 +44,19 @@ const dur = (sec) => {
 const shade = (v) => (v >= 0.75 ? "#1F4FB8" : v >= 0.65 ? "#6F8FD6" : "#B9C6E4");
 const norm = (s) => String(s || "").replace(/[^一-龥a-zA-Z0-9]/g, "");
 const stateOf = (clip) => MARK_STATE[String(clip.mark || "PENDING").toUpperCase()] || "todo";
+// 旧任务的 grade 是按场次排名分配的，aiGrade 才是精修档位。旧版精修失败时曾默认填 B。
+const legacyFallback = (c) => c.signals?.aiGrade && c.signals.refineReason == null;
+const gradeOf = (c) => legacyFallback(c) ? null : c.signals?.aiGrade ?? c.signals?.grade;
+const reviewReason = (c) => c.signals?.reviewReason || (legacyFallback(c) ? "精修失败，保留初选范围" : c.aiStatus === "UNVERIFIED" ? "引用未核实" : "");
+const lowPriority = (c) => gradeOf(c) === "C" && !reviewReason(c);
+const priority = (c) => lowPriority(c) ? 2 : reviewReason(c) ? 1 : 0;
+const byQuality = (a, b) => priority(a) - priority(b) || (b.score || 0) - (a.score || 0);
+const byTime = (a, b) => a.startOffset - b.startOffset;
+function pendingQueue(items, sort, showLow) {
+  const pending = items.filter((c) => stateOf(c) === "todo");
+  const preferred = pending.filter((c) => !lowPriority(c));
+  return (showLow || !preferred.length ? pending : preferred).sort(sort === "time" ? byTime : byQuality);
+}
 
 // 识别分段可能长达几十秒：按标点和长度切成 SRT 式短句，按字数比例估算每句起止，画面字幕和字幕栏都用它
 const CUE_MAX_CHARS = 18;
@@ -140,6 +153,7 @@ export default function ClipReviewView({ anchor, session, onBack, onSubmitClip, 
   const [selId, setSelId] = useState(null);
   const [filter, setFilter] = useState("todo");
   const [sort, setSort] = useState("score");
+  const [showLow, setShowLow] = useState(false);
   const [t, setT] = useState(0);
   const [playing, setPlaying] = useState(false);
   // 预览片段 {path, start, end}：start/end 是它在场次时间轴上的秒数
@@ -197,7 +211,7 @@ export default function ClipReviewView({ anchor, session, onBack, onSubmitClip, 
       .then(([items, context]) => {
         if (cancelled) return;
         if (context) setCtx(context);
-        const first = [...items].sort((a, b) => (b.score || 0) - (a.score || 0)).find((c) => stateOf(c) === "todo") || items[0];
+        const first = pendingQueue(items, sort, showLow)[0] || items[0];
         if (first) {
           void clientLog(`selected first=${brief(first)}`);
           setSelId(first.id);
@@ -426,9 +440,10 @@ export default function ClipReviewView({ anchor, session, onBack, onSubmitClip, 
     }
   };
   const visible = useMemo(() => {
+    if (filter === "todo") return pendingQueue(clips, sort, showLow);
     const list = clips.filter((c) => filter === "all" || stateOf(c) === filter);
-    return list.sort(sort === "score" ? (a, b) => (b.score || 0) - (a.score || 0) : (a, b) => a.startOffset - b.startOffset);
-  }, [clips, filter, sort]);
+    return list.sort(sort === "score" ? byQuality : byTime);
+  }, [clips, filter, sort, showLow]);
 
   // 录播源文件往往很大且索引在末尾，软件内播放器加载不了；按需生成几分钟的预览片段来播放
   const loadPreview = async (from, to, target, play = false) => {
@@ -466,8 +481,7 @@ export default function ClipReviewView({ anchor, session, onBack, onSubmitClip, 
     return [Math.min(b.s, c.startOffset) - PRE, Math.max(b.e, c.endOffset) + POST];
   };
 
-  const select = (id) => {
-    const c = clips.find((x) => x.id === id);
+  const select = (id, c = clips.find((x) => x.id === id)) => {
     if (!c) return;
     setSelId(id);
     setUndoStack([]);
@@ -581,15 +595,20 @@ export default function ClipReviewView({ anchor, session, onBack, onSubmitClip, 
   // 单条重提进行中
   const [refining, setRefining] = useState(false);
 
-  // AI 重提：只对当前这条重新精修起止，不动其他切片；成功后按新边界重新剪辑
+  // 重提只保存边界和评估结果，投稿时才重新剪辑。
   const refineOne = async () => {
     if (!clip || refining) return;
+    const request = previewReq.current;
     setRefining(true);
     setMessage("");
     try {
       const msg = await invokeCommand("anchor_clip_refine_one", { clipId: clip.id });
       setMessage(typeof msg === "string" ? msg : msg?.message || "重提完成");
-      await loadClips();
+      const fresh = (await loadClips()).find((c) => c.id === clip.id);
+      if (fresh && (fresh.startOffset !== clip.startOffset || fresh.endOffset !== clip.endOffset)) {
+        setStale((prev) => ({ ...prev, [clip.id]: true }));
+        if (previewReq.current === request) select(clip.id, fresh);
+      }
     } catch (err) {
       setMessage(err?.message || "重提失败");
     } finally {
@@ -647,12 +666,10 @@ export default function ClipReviewView({ anchor, session, onBack, onSubmitClip, 
       setMessage(err?.message || "标记失败");
       return;
     }
-    const updated = clips.map((c) => (c.id === clip.id ? { ...c, mark: value } : c));
-    setClips(updated);
-    // 标记后跳到下一条待评阅（按综合分）
-    const order = [...updated].sort((a, b) => (b.score || 0) - (a.score || 0));
+    setClips((prev) => prev.map((c) => (c.id === clip.id ? { ...c, mark: value } : c)));
+    const order = pendingQueue(clips, sort, showLow);
     const idx = order.findIndex((c) => c.id === clip.id);
-    const next = order.slice(idx + 1).concat(order.slice(0, idx)).find((c) => stateOf(c) === "todo");
+    const next = order[idx + 1] || order.find((c) => c.id !== clip.id) || pendingQueue(clips.filter((c) => c.id !== clip.id), sort, showLow)[0];
     if (next) select(next.id);
   };
 
@@ -670,7 +687,7 @@ export default function ClipReviewView({ anchor, session, onBack, onSubmitClip, 
     try {
       await invokeCommand("anchor_clip_delete", { clipId: clip.id });
       const items = await loadClips();
-      const next = items.find((c) => stateOf(c) === "todo") || items[0];
+      const next = pendingQueue(items, sort, showLow)[0] || items[0];
       if (next) select(next.id);
       else setSelId(null);
     } catch (err) {
@@ -734,7 +751,7 @@ export default function ClipReviewView({ anchor, session, onBack, onSubmitClip, 
   }, [selId, loading, sideTab]);
   useEffect(() => {
     keepVisible(queueRef.current, queueRef.current?.querySelector(`[data-id="${selId}"]`), false);
-  }, [selId, filter, sort, queueOpen]);
+  }, [selId, filter, sort, showLow, queueOpen]);
 
   if (loading) {
     return <div className="rounded-2xl bg-white p-8 text-sm text-[var(--muted)] shadow-sm ring-1 ring-black/5">加载切片与字幕中...</div>;
@@ -747,6 +764,7 @@ export default function ClipReviewView({ anchor, session, onBack, onSubmitClip, 
   const hot = Math.max(1, sortedHeat[Math.floor(sortedHeat.length / 2)] || 1) * 2;
   const counts = {
     todo: clips.filter((c) => stateOf(c) === "todo").length,
+    low: clips.filter((c) => stateOf(c) === "todo" && lowPriority(c)).length,
     pass: clips.filter((c) => stateOf(c) === "pass").length,
     reject: clips.filter((c) => stateOf(c) === "reject").length,
     submitted: clips.filter((c) => stateOf(c) === "submitted").length,
@@ -764,6 +782,7 @@ export default function ClipReviewView({ anchor, session, onBack, onSubmitClip, 
   }
 
   const b = boundsOf(clip);
+  const visibleIndex = visible.findIndex((c) => c.id === clip.id);
   const changed = b.s !== clip.startOffset || b.e !== clip.endOffset;
   const cs = Math.max(0, Math.min(b.s, clip.startOffset) - PRE);
   const ce = Math.max(b.e, clip.endOffset) + POST;
@@ -847,10 +866,10 @@ export default function ClipReviewView({ anchor, session, onBack, onSubmitClip, 
               return (
                 <button
                   key={c.id}
-                  title={`${c.titles?.[0] || ""}（${hms(c.startOffset)}）`}
+                  title={`${c.titles?.[0] || ""}（${hms(c.startOffset)}）${reviewReason(c)}`}
                   onClick={() => select(c.id)}
                   className={`relative flex h-9 flex-none items-center justify-center rounded-md text-[11px] font-semibold tabular-nums ${c.id === clip.id ? "bg-[#F2A900] text-[#16181D]" : "text-white"}`}
-                  style={c.id === clip.id ? undefined : { background: st === "reject" ? "#C9CDD6" : shade(c.score || 0) }}
+                  style={c.id === clip.id ? undefined : { background: st === "reject" ? "#C9CDD6" : reviewReason(c) ? "#B86118" : shade(c.score || 0) }}
                 >
                   {i + 1}
                   {st !== "todo" ? <span className={`absolute right-0.5 top-0.5 h-1.5 w-1.5 rounded-full ${st === "pass" ? "bg-[#2E9D5B]" : "bg-[#B42318]"}`} /> : null}
@@ -897,7 +916,7 @@ export default function ClipReviewView({ anchor, session, onBack, onSubmitClip, 
             <div className="flex items-center gap-2 text-xs text-[var(--muted)]">
               排序
               {[
-                ["score", "综合分"],
+                ["score", "质量优先"],
                 ["time", "时间"],
               ].map(([id, label]) => (
                 <button
@@ -908,6 +927,12 @@ export default function ClipReviewView({ anchor, session, onBack, onSubmitClip, 
                   {label}
                 </button>
               ))}
+              {filter === "todo" && counts.low > 0 && counts.low < counts.todo ? (
+                <label className="ml-auto flex items-center gap-1 whitespace-nowrap">
+                  <input type="checkbox" checked={showLow} onChange={(e) => setShowLow(e.target.checked)} />
+                  含 C 档 {counts.low}
+                </label>
+              ) : null}
             </div>
           </div>
           <div ref={queueRef} className="relative min-h-0 flex-1 overflow-y-auto">
@@ -930,10 +955,11 @@ export default function ClipReviewView({ anchor, session, onBack, onSubmitClip, 
                       </span>
                     </span>
                     <span className="flex flex-none flex-col items-end gap-1">
-                      <span className="text-xl font-bold tabular-nums text-[#1F4FB8]">{c.signals?.grade ? `${c.signals.grade} ` : ""}{sc ? Number(sc.total).toFixed(1) : (c.score || 0).toFixed(2)}</span>
+                      <span className="text-xl font-bold tabular-nums text-[#1F4FB8]">{gradeOf(c) ? `${gradeOf(c)} ` : ""}{sc ? Number(sc.total).toFixed(1) : (c.score || 0).toFixed(2)}</span>
                       <span className={`rounded px-1.5 py-px text-[11px] ${STATE_CLASS[st]}`}>{STATE_LABEL[st]}</span>
                     </span>
                   </span>
+                  {reviewReason(c) ? <span className="text-xs text-[#9A4A0C]">需复核：{reviewReason(c)}</span> : null}
                   {sc ? (
                     <span className="grid w-full grid-cols-5 gap-1">
                       {DIMS.map(([k, label]) => (
@@ -1213,7 +1239,7 @@ export default function ClipReviewView({ anchor, session, onBack, onSubmitClip, 
             <div className="flex flex-col gap-4">
               <div className="flex flex-col gap-1.5">
                 <span className="text-xs text-[var(--muted)]">
-                  评分（{clip.signals?.grade ? `${clip.signals.grade} 档 · ` : ""}综合 <b className="text-[#1F4FB8]">{scores ? Number(scores.total).toFixed(1) : (clip.score || 0).toFixed(2)}</b>）
+                  评分（{gradeOf(clip) ? `${gradeOf(clip)} 档 · ` : ""}综合 <b className="text-[#1F4FB8]">{scores ? Number(scores.total).toFixed(1) : (clip.score || 0).toFixed(2)}</b>）
                 </span>
                 {scores
                   ? DIMS.map(([k, label]) => (
@@ -1231,6 +1257,7 @@ export default function ClipReviewView({ anchor, session, onBack, onSubmitClip, 
                 ) : null}
               </div>
               <div className="flex flex-col gap-1.5 text-sm leading-relaxed text-[var(--ink)]">
+                {reviewReason(clip) ? <span className="text-xs text-[#9A4A0C]">需复核：{reviewReason(clip)}</span> : null}
                 <span className="text-xs text-[var(--muted)]">推荐理由</span>
                 <span>{clip.reason || "-"}</span>
                 {clip.signals?.refineReason ? <span className="text-xs text-[var(--muted)]">精修：{clip.signals.refineReason}</span> : null}
@@ -1245,9 +1272,10 @@ export default function ClipReviewView({ anchor, session, onBack, onSubmitClip, 
         <button className="h-9 rounded-lg border border-black/10 bg-white px-3 text-sm" onClick={() => step(-1)}>上一条</button>
         <button className="h-9 rounded-lg border border-black/10 bg-white px-3 text-sm" onClick={() => step(1)}>下一条</button>
         <span className="text-xs text-[var(--muted)]">
-          第 {Math.max(0, visible.findIndex((c) => c.id === clip.id)) + 1} / {visible.length || clips.length} 条 · 当前：{STATE_LABEL[stateOf(clip)]}
+          {visibleIndex >= 0 ? `第 ${visibleIndex + 1} / ${visible.length} 条 · ` : ""}当前：{STATE_LABEL[stateOf(clip)]}
         </span>
-        <span className="rounded-full bg-[#FFF3E6] px-2.5 py-0.5 text-xs text-[#9A4A0C]">待评阅 {counts.todo}</span>
+        {reviewReason(clip) ? <span className="text-xs font-medium text-[#9A4A0C]">需复核：{reviewReason(clip)}</span> : null}
+        <span className="rounded-full bg-[#FFF3E6] px-2.5 py-0.5 text-xs text-[#9A4A0C]">待评阅 {counts.todo}{filter === "todo" && counts.todo > visible.length ? `（已折叠 C 档 ${counts.low}）` : ""}</span>
         <span className="rounded-full bg-[#E8F5EE] px-2.5 py-0.5 text-xs text-[#1F7A45]">已通过 {counts.pass}</span>
         <span className="rounded-full bg-black/5 px-2.5 py-0.5 text-xs text-[var(--muted)]">已淘汰 {counts.reject}</span>
         <span className="flex-1" />

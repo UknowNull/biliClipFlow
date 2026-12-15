@@ -651,7 +651,7 @@ async fn label_chunk(settings: &settings::LlmSettings, mode: &str, room_title: &
         "required": ["items"]
     });
     let value = llm::chat_json(settings, mode, LABEL_RULES, &user, &schema).await?;
-    let items: Vec<LabelItem> = serde_json::from_value(value.get("items").cloned().unwrap_or(json!([]))).map_err(|e| format!("模型输出字段不完整: {}", e))?;
+    let items: Vec<LabelItem> = serde_json::from_value(value["items"].clone()).map_err(|e| format!("模型输出字段不完整: {}", e))?;
     let mut out: Vec<Detected> = items
         .into_iter()
         .filter(|i| i.start_line <= i.end_line && i.end_line < lines.len())
@@ -817,7 +817,7 @@ async fn transcript_starts(settings: &settings::LlmSettings, mode: &str, pass: &
                 "required": ["starts"]
             });
             let value = llm::chat_json(settings, mode, SEGMENT_RULES, &user, &schema).await?;
-            let found: Vec<SegStart> = serde_json::from_value(value.get("starts").cloned().unwrap_or(json!([]))).map_err(|e| format!("模型输出字段不完整: {}", e))?;
+            let found: Vec<SegStart> = serde_json::from_value(value["starts"].clone()).map_err(|e| format!("模型输出字段不完整: {}", e))?;
             for f in found.into_iter().filter(|f| f.start_line < rows.len()) {
                 // 第一句提前半秒，避免切掉开头
                 let t = (rows[f.start_line].0 - 0.5).max(from);
@@ -1050,8 +1050,11 @@ fn merge_same_episode(items: Vec<Detected>) -> Vec<Detected> {
     let mut out: Vec<Detected> = Vec::new();
     for item in items {
         match out.last_mut() {
-            Some(prev) if prev.work_title == item.work_title && prev.season == item.season && prev.episode == item.episode && item.start - prev.end <= 60.0 => {
-                prev.end = item.end;
+            Some(prev) if prev.category == item.category && prev.work_title == item.work_title && item.work_title != "未知作品"
+                && prev.season == item.season && prev.episode == item.episode && item.start - prev.end <= 60.0
+                // 番剧、电视剧的两个空集号不能证明是同一集。
+                && (!matches!(item.category.as_str(), "anime" | "tv") || !item.episode.trim().is_empty()) => {
+                prev.end = prev.end.max(item.end);
             }
             _ => out.push(item),
         }
@@ -1404,6 +1407,8 @@ mod tests {
             t += 4.0;
         }
         let d = |a, b, ep: &str| Detected { start: a, end: b, category: "anime".into(), work_title: "x".into(), season: String::new(), episode: ep.into(), reason: String::new() };
+        assert_eq!(merge_same_episode(vec![d(0.0, 1440.0, ""), d(1440.0, 3000.0, "")]).len(), 2);
+        assert_eq!(merge_same_episode(vec![d(0.0, 720.0, "1"), d(720.0, 1440.0, "1")]).len(), 1);
         let out = finalize_items(vec![d(0.0, 1440.0, "1"), d(1440.0, 3000.0, "2")], &s, 0.45, &[], 0.0, 3000.0);
         assert_eq!(out.len(), 2);
         // 精修后的分界不再被拉到附近最静处（正片暗场会把分界带偏）

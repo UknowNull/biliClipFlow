@@ -630,15 +630,11 @@ fn complete_clips(clips: Vec<TopicClip>) -> Vec<TopicClip> {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Refined {
-    #[serde(default)]
     pub start_line: usize,
-    #[serde(default)]
     pub end_line: usize,
-    #[serde(default)]
+    pub highlight_line: usize,
     pub keep: bool,
-    #[serde(default)]
     pub grade: String,
-    #[serde(default)]
     pub reason: String,
     /// 按精修后的起止核对过的第一个标题、封面字：原来的对得上就照抄，讲的事不在新起止内就重写
     #[serde(default)]
@@ -671,7 +667,8 @@ const REFINE_RULES: &str = "你是B站直播切片编辑，正在精修一条候
    A＝有明确的笑点或金句，主播反应强烈，弹幕有明显增多，不看前后文也能看懂，值得优先投稿；
    B＝主播有自己的笑点或鲜明观点，不看前后文能看懂，弹幕有反应；
    C＝其余情况，包括：看视频时插一两句吐槽、对剧情或史实的普通评论、观点平淡、弹幕没有反应、需要前文背景才能看懂。
-   一场直播里通常 A 不超过一成、B 约三成，其余都是 C。
+   逐条独立评级，不按比例分配，可以没有 A。转写未标【弹幕N】表示缺少弹幕数据，不能当作没有反应，不据此降档。
+   highlightLine：在起止内选最能体现这个标题的主播本人发言或反应行号，不能选纯念SC、念弹幕或纯原片。keep 为 false 时填 startLine。
 5. 只能依据转写判断，转写有识别错误时按上下文理解。先写 reason：一句话说明起止为什么选在这里、为什么是这个档位；再按 reason 的结论填 keep 和 grade，两者必须与 reason 一致。
 6. 字幕纠错（textFixes）：转写是语音识别生成的，会压成字幕给观众看，规划时顺带纠错——只修「明显读不通、明显同音/形近错字、明显漏字」和写错的人名、作品名、游戏名（以弹幕关键词、SC 原文、弹幕原文的写法为准），宁缺毋滥，没有就给空数组 []。
    orig 抄对应行的转写文字（不含行号、方括号标注和行尾括号里的原文）；fixed 是整句修正后的文字，只改错字，不润色、不删语气词、不改写句式；最多 10 条，按错得最明显的挑。
@@ -817,7 +814,7 @@ pub async fn refine_clip(settings: &LlmSettings, mode: &str, profile: Profile, i
     let schema = json!({
         "type": "object",
         "properties": {
-            "startLine": line, "endLine": line,
+            "startLine": line, "endLine": line, "highlightLine": line,
             // reason 放在 keep、grade 前面：模型按顺序生成，先写理由再定档，
             // 否则会先拍一个档位，理由写到最后结论却更高（实测 530 条里 336 条字段比理由低一档）
             "reason": {"type": "string"},
@@ -839,10 +836,16 @@ pub async fn refine_clip(settings: &LlmSettings, mode: &str, profile: Profile, i
                 }
             }
         },
-        "required": ["startLine", "endLine", "reason", "keep", "grade", "title", "coverText", "textFixes"]
+        "required": ["startLine", "endLine", "highlightLine", "reason", "keep", "grade", "title", "coverText", "textFixes"]
     });
     let value = chat_json(settings, mode, &system, &user, &schema).await?;
-    serde_json::from_value(value).map_err(|e| format!("模型输出字段不完整: {}", e))
+    let x: Refined = serde_json::from_value(value).map_err(|e| format!("模型输出字段不完整: {}", e))?;
+    if x.end_line > input.last_line || !(x.start_line..=x.end_line).contains(&x.highlight_line)
+        || !matches!(x.grade.as_str(), "A" | "B" | "C") || x.reason.trim().is_empty()
+    {
+        return Err("模型返回的精修行号、档位或理由无效".into());
+    }
+    Ok(x)
 }
 
 fn normalize(s: &str) -> Vec<char> {
@@ -947,13 +950,14 @@ mod tests {
     fn refined_parses_text_fix_line_numbers() {
         // 模型按 schema 返回 camelCase 字段；行号读丢会让所有纠错都去比第 0 行而被拒
         let r: Refined = serde_json::from_str(
-            r#"{"startLine":3,"endLine":9,"reason":"","keep":true,"grade":"B","textFixes":[{"startLine":5,"orig":"楠姐","fixed":"奶姐"}]}"#,
+            r#"{"startLine":3,"endLine":9,"highlightLine":6,"reason":"回应完整","keep":true,"grade":"B","textFixes":[{"startLine":5,"orig":"楠姐","fixed":"奶姐"}]}"#,
         )
         .unwrap();
+        assert_eq!(r.highlight_line, 6);
         assert_eq!(r.text_fixes.len(), 1);
         assert_eq!(r.text_fixes[0].start_line, 5);
         assert!(r.title.is_empty() && r.cover_text.is_empty());
-        let r: Refined = serde_json::from_str(r#"{"startLine":1,"endLine":2,"keep":true,"grade":"A","title":"新标题","coverText":"一行 两行"}"#).unwrap();
+        let r: Refined = serde_json::from_str(r#"{"startLine":1,"endLine":2,"highlightLine":2,"reason":"金句","keep":true,"grade":"A","title":"新标题","coverText":"一行 两行"}"#).unwrap();
         assert_eq!((r.title.as_str(), r.cover_text.as_str()), ("新标题", "一行 两行"));
     }
 
