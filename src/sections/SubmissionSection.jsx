@@ -186,9 +186,15 @@ export default function SubmissionSection({
   const [defaultBaiduSyncPath, setDefaultBaiduSyncPath] = useState("/录播");
   const [updateTaskId, setUpdateTaskId] = useState("");
   const [updateTaskDir, setUpdateTaskDir] = useState("");
-  const [updateSourceVideos, setUpdateSourceVideos] = useState([emptySource(0)]);
+  const initialUpdateSourcesRef = useRef(null);
+  if (!initialUpdateSourcesRef.current) {
+    initialUpdateSourcesRef.current = [emptySource(0)];
+  }
+  const [updateSourceVideos, setUpdateSourceVideos] = useState(
+    initialUpdateSourcesRef.current,
+  );
   const [updateMergeItems, setUpdateMergeItems] = useState(() =>
-    buildMergeItemsFromSources([emptySource(0)]),
+    buildMergeItemsFromSources(initialUpdateSourcesRef.current),
   );
   const [updateMergeSelection, setUpdateMergeSelection] = useState(() => new Set());
   const [updateSegmentationEnabled, setUpdateSegmentationEnabled] = useState(true);
@@ -3670,6 +3676,9 @@ export default function SubmissionSection({
         defaultBaiduSyncPath={defaultBaiduSyncPath}
         formatDurationHms={formatDurationHms}
         handleChooseSourceRemotePart={handleChooseSourceRemotePart}
+        setSourceRemotePickerIndex={setSourceRemotePickerIndex}
+        setSourceRemotePickerOpen={setSourceRemotePickerOpen}
+        setSourceRemotePickerTarget={setSourceRemotePickerTarget}
         handleOpenSyncPicker={handleOpenSyncPicker}
         isVideoFilePath={isVideoFilePath}
         loadTasks={loadTasks}

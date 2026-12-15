@@ -225,18 +225,15 @@ pub(super) async fn run_submission_workflow(
         return Err("未找到可用的源视频".to_string());
     }
 
-    let merge_groups = if !is_update_workflow {
-        resolve_merge_groups(&context, &task_id, workflow_config.as_ref(), &sources)
-    } else {
-        Vec::new()
-    };
+    let merge_groups =
+        resolve_merge_groups(&context, &task_id, workflow_config.as_ref(), &sources);
     let has_merge_groups_config = workflow_config
         .as_ref()
-        .and_then(|config| config.get("mergeGroups"))
+        .and_then(|config| config.get("mergeGroups").or_else(|| config.get("merge_groups")))
         .and_then(|value| value.as_array())
         .map(|list| !list.is_empty())
         .unwrap_or(false);
-    if !is_update_workflow && (merge_groups.len() > 1 || has_merge_groups_config) {
+    if !merge_groups.is_empty() && (merge_groups.len() > 1 || has_merge_groups_config) {
         let mut prepared_groups = Vec::new();
         for group in merge_groups {
             let normalized = match ensure_sources_ready(
@@ -272,9 +269,14 @@ pub(super) async fn run_submission_workflow(
         update_submission_status(&context, &task_id, "CLIPPING")?;
 
         let base_dir = resolve_submission_base_dir(&context, &task_id);
-        let workflow_dir = base_dir
-            .join("runs")
-            .join(sanitize_filename(&workflow_instance_id));
+        let workflow_dir = if is_update_workflow {
+            let update_stamp = sanitize_filename(&format!("update_{}", now_rfc3339()));
+            base_dir.join("updates").join(update_stamp)
+        } else {
+            base_dir
+                .join("runs")
+                .join(sanitize_filename(&workflow_instance_id))
+        };
         let clip_dir = workflow_dir.join("cut");
         append_log(
             &context.app_log_path,
@@ -422,12 +424,30 @@ pub(super) async fn run_submission_workflow(
             &task_id,
             &all_clip_sources,
             &all_clip_outputs,
-            true,
+            !is_update_workflow,
         )?;
 
         update_submission_status(&context, &task_id, "MERGING")?;
         let _ = update_workflow_status(&context, &task_id, "RUNNING", Some("MERGING"), 40.0);
         let merge_stamp = sanitize_filename(&now_rfc3339());
+        let (existing_merged_count, existing_merged_max_order) = if is_update_workflow {
+            context
+                .db
+                .with_conn(|conn| {
+                    conn.query_row(
+                        "SELECT COUNT(*), COALESCE(MAX(COALESCE(sort_order, 0)), 0) FROM merged_video WHERE task_id = ?1",
+                        [&task_id],
+                        |row| {
+                            let count: i64 = row.get(0)?;
+                            let max_order: i64 = row.get(1)?;
+                            Ok((count.max(0) as usize, max_order.max(0)))
+                        },
+                    )
+                })
+                .map_err(|err| err.to_string())?
+        } else {
+            (0, 0)
+        };
         let mut merged_outputs: Vec<(i64, PathBuf)> = Vec::new();
         for (index, group) in prepared_groups.iter().enumerate() {
             let merge_output =
@@ -500,11 +520,20 @@ pub(super) async fn run_submission_workflow(
                 "submission_merge_verify",
                 Some(index + 1),
             )?;
+            let merged_sort_order = if !is_update_workflow {
+                Some((index + 1) as i64)
+            } else if existing_merged_max_order > 0 {
+                Some(existing_merged_max_order + (index + 1) as i64)
+            } else if existing_merged_count > 0 {
+                None
+            } else {
+                Some((index + 1) as i64)
+            };
             let merged_id = save_merged_video_with_sort_order(
                 &context,
                 &task_id,
                 &merge_output,
-                Some((index + 1) as i64),
+                merged_sort_order,
             )?;
             append_log(
                 &context.app_log_path,
@@ -540,15 +569,25 @@ pub(super) async fn run_submission_workflow(
         }
 
         let workflow_settings = load_workflow_settings(&context, &task_id);
-        let mut next_part_order: i64 = 1;
-        let mut next_name_index: usize = 1;
-        let _ = context.db.with_conn(|conn| {
-            conn.execute(
-                "DELETE FROM task_output_segment WHERE task_id = ?1",
-                [&task_id],
+        let (mut next_part_order, mut next_name_index) = if is_update_workflow {
+            let (existing_count, max_order) = load_output_segment_stats(&context, &task_id)?;
+            let name_start_index = resolve_update_name_start_index(
+                &context,
+                &task_id,
+                existing_count,
+                workflow_settings.segment_prefix.as_deref(),
             )?;
-            Ok(())
-        });
+            (max_order + 1, name_start_index)
+        } else {
+            let _ = context.db.with_conn(|conn| {
+                conn.execute(
+                    "DELETE FROM task_output_segment WHERE task_id = ?1",
+                    [&task_id],
+                )?;
+                Ok(())
+            });
+            (1, 1)
+        };
 
         if workflow_settings.enable_segmentation {
             let _ = wait_for_workflow_ready(&context, &task_id).await?;
@@ -620,7 +659,7 @@ pub(super) async fn run_submission_workflow(
             }
         } else {
             let task = load_task_record(&context, &task_id)?;
-            if is_non_segmented_task(&task) {
+            if is_update_workflow || is_non_segmented_task(&task) {
                 for (index, (merged_id, merged_path)) in merged_outputs.iter().enumerate() {
                     append_output_segments(
                         &context,

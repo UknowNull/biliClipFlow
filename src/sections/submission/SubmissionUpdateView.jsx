@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from "react";
 import {
   buildMergeGroupId,
   buildSourceVideoPayload,
@@ -8,6 +9,7 @@ import {
   isDirectSourceInput,
   isDownloadUrlInput,
   resolveSourceRemoteInput,
+  resolveUploadPartTitles,
 } from "./helpers";
 import { validateSourceVideos } from "../../lib/submissionEditDiff";
 import { invokeCommand } from "../../lib/tauri";
@@ -33,6 +35,9 @@ export default function SubmissionUpdateView({
   parseHmsToSeconds,
   resetUpdateState,
   setMessage,
+  setSourceRemotePickerIndex,
+  setSourceRemotePickerOpen,
+  setSourceRemotePickerTarget,
   setSubmissionView,
   setUpdateBaiduSync,
   setUpdateImportInput,
@@ -63,6 +68,373 @@ export default function SubmissionUpdateView({
   updateWorkflowConfig,
 }) {
   const isUpdateView = submissionView === "update";
+  const [draggingUpdateMergeItemId, setDraggingUpdateMergeItemId] = useState("");
+  const [draggingUpdateMergeGroupSource, setDraggingUpdateMergeGroupSource] = useState({
+    groupId: "",
+    sourceId: "",
+  });
+  const updateMergeDragRef = useRef({ activeId: "", overId: "" });
+  const updateMergeGroupDragRef = useRef({ groupId: "", activeId: "", overId: "" });
+
+  const groupedSourceIds = buildGroupedSourceIdSet(updateMergeItems);
+  const updateUploadTitleHints = resolveUploadPartTitles(updateMergeItems, updateSourceVideos);
+
+  const openSourceRemotePicker = (index) => {
+    setSourceRemotePickerTarget?.("update");
+    setSourceRemotePickerIndex?.(index);
+    setSourceRemotePickerOpen?.(true);
+  };
+
+  const updateUpdateMergeGroupTitle = (groupId, value) => {
+    setUpdateMergeItems((prev) =>
+      prev.map((item) =>
+        item.type === "GROUP" && item.id === groupId
+          ? applyUploadTitle(item, value)
+          : item,
+      ),
+    );
+  };
+
+  const reorderUpdateMergeItems = (fromId, toId) => {
+    if (!fromId || !toId || fromId === toId) return;
+    setUpdateMergeItems((prev) => {
+      const fromIdx = prev.findIndex((item) => item.id === fromId);
+      const toIdx = prev.findIndex((item) => item.id === toId);
+      if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return prev;
+      const next = [...prev];
+      const [moved] = next.splice(fromIdx, 1);
+      next.splice(toIdx, 0, moved);
+      return next;
+    });
+  };
+
+  const reorderUpdateMergeGroupSources = (groupId, fromSourceId, toSourceId) => {
+    if (!groupId || !fromSourceId || !toSourceId || fromSourceId === toSourceId) return;
+    setUpdateMergeItems((prev) =>
+      prev.map((item) => {
+        if (item.type !== "GROUP" || item.id !== groupId) return item;
+        const list = [...(item.sourceIds || [])];
+        const fromIdx = list.indexOf(fromSourceId);
+        const toIdx = list.indexOf(toSourceId);
+        if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return item;
+        const [moved] = list.splice(fromIdx, 1);
+        list.splice(toIdx, 0, moved);
+        return { ...item, sourceIds: list };
+      }),
+    );
+  };
+
+  useEffect(() => {
+    if (!draggingUpdateMergeItemId && !draggingUpdateMergeGroupSource.sourceId) {
+      return undefined;
+    }
+    const onMove = (event) => {
+      const { clientX, clientY } = event;
+      if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) return;
+      const target = document.elementFromPoint(clientX, clientY);
+      if (!target || typeof target.closest !== "function") return;
+
+      if (updateMergeDragRef.current.activeId) {
+        const row = target.closest("[data-update-merge-item-id]");
+        const overId = String(row?.dataset?.updateMergeItemId || "").trim();
+        if (overId && overId !== updateMergeDragRef.current.overId) {
+          updateMergeDragRef.current.overId = overId;
+          reorderUpdateMergeItems(updateMergeDragRef.current.activeId, overId);
+        }
+      }
+      if (updateMergeGroupDragRef.current.activeId) {
+        const row = target.closest("[data-update-merge-source-id]");
+        const overGroupId = String(row?.dataset?.updateMergeGroupId || "").trim();
+        const overSourceId = String(row?.dataset?.updateMergeSourceId || "").trim();
+        if (
+          overGroupId === updateMergeGroupDragRef.current.groupId &&
+          overSourceId &&
+          overSourceId !== updateMergeGroupDragRef.current.overId
+        ) {
+          updateMergeGroupDragRef.current.overId = overSourceId;
+          reorderUpdateMergeGroupSources(
+            updateMergeGroupDragRef.current.groupId,
+            updateMergeGroupDragRef.current.activeId,
+            overSourceId,
+          );
+        }
+      }
+    };
+    const onUp = () => {
+      updateMergeDragRef.current = { activeId: "", overId: "" };
+      updateMergeGroupDragRef.current = { groupId: "", activeId: "", overId: "" };
+      setDraggingUpdateMergeItemId("");
+      setDraggingUpdateMergeGroupSource({ groupId: "", sourceId: "" });
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+    };
+  }, [draggingUpdateMergeItemId, draggingUpdateMergeGroupSource.sourceId]);
+
+  const handleUpdateMergeItemPointerDown = (event, itemId) => {
+    if (event.button !== 0) return;
+    const normalizedId = String(itemId || "").trim();
+    if (!normalizedId) return;
+    event.preventDefault();
+    event.stopPropagation();
+    updateMergeDragRef.current = { activeId: normalizedId, overId: normalizedId };
+    setDraggingUpdateMergeItemId(normalizedId);
+  };
+
+  const handleUpdateMergeGroupSourcePointerDown = (event, groupId, sourceId) => {
+    if (event.button !== 0) return;
+    const gId = String(groupId || "").trim();
+    const sId = String(sourceId || "").trim();
+    if (!gId || !sId) return;
+    event.preventDefault();
+    event.stopPropagation();
+    updateMergeGroupDragRef.current = { groupId: gId, activeId: sId, overId: sId };
+    setDraggingUpdateMergeGroupSource({ groupId: gId, sourceId: sId });
+  };
+
+  const resolveUpdateSourceIndexById = (sourceId) =>
+    updateSourceVideos.findIndex((item) => item.localId === sourceId);
+
+  // 主表与合并组内层子表共用同一套固定列宽，保证每一列严格垂直对齐
+  const renderTableColGroup = () => (
+    <colgroup>
+      <col className="w-[62px]" />
+      <col className="w-[46px]" />
+      <col className="w-[64px]" />
+      <col className="w-[260px]" />
+      <col className="w-[220px]" />
+      <col className="w-[112px]" />
+      <col className="w-[132px]" />
+      <col className="w-[96px]" />
+      <col className="w-[96px]" />
+      <col className="w-[68px]" />
+      <col className="w-[92px]" />
+    </colgroup>
+  );
+
+  const renderUpdateMergeSourceRow = ({
+    sourceId,
+    displayIndex,
+    groupId = "",
+    mergeItemId = "",
+  }) => {
+    const sourceIndex = resolveUpdateSourceIndexById(sourceId);
+    if (sourceIndex < 0) return null;
+    const source = updateSourceVideos[sourceIndex];
+    const isGroupedRow = Boolean(groupId);
+    const activeMergeId = mergeItemId || sourceId;
+    const mergeItem = !isGroupedRow
+      ? updateMergeItems.find((i) => i.type === "SOURCE" && i.sourceId === sourceId)
+      : null;
+    const isStandalone = mergeItem?.standalone ?? false;
+    const isDragging = isGroupedRow
+      ? draggingUpdateMergeGroupSource.groupId === groupId &&
+        draggingUpdateMergeGroupSource.sourceId === sourceId
+      : draggingUpdateMergeItemId === activeMergeId;
+    const partTitleText =
+      source.sourceType === "BAIDU"
+        ? source.remotePath || "网盘视频"
+        : source.remotePartTitle ||
+          (source.remoteBvid
+            ? "未指定分P"
+            : source.remoteVideoUrl
+              ? "下载链接"
+              : "-");
+    const bindingSummary = formatSourceBindingSummary(source);
+
+    return (
+      <tr
+        key={`${groupId || "single"}-${sourceId}`}
+        data-update-merge-item-id={!isGroupedRow ? activeMergeId : undefined}
+        data-update-merge-group-id={isGroupedRow ? groupId : undefined}
+        data-update-merge-source-id={isGroupedRow ? sourceId : undefined}
+        className={`border-t border-black/5 align-middle ${isDragging ? "bg-black/5" : "hover:bg-black/[0.015]"}`}
+      >
+        <td className="px-2 py-2 text-xs text-[var(--muted)]">
+          <div className="flex items-center justify-center gap-1">
+            <span
+              className="cursor-grab select-none text-sm leading-none text-[var(--muted)]"
+              onPointerDown={(event) => {
+                if (isGroupedRow) {
+                  handleUpdateMergeGroupSourcePointerDown(event, groupId, sourceId);
+                  return;
+                }
+                handleUpdateMergeItemPointerDown(event, activeMergeId);
+              }}
+              style={{ touchAction: "none" }}
+              title="拖动排序"
+            >
+              ≡
+            </span>
+            <span className="tabular-nums">{displayIndex}</span>
+          </div>
+        </td>
+        <td className="px-2 py-2 text-center">
+          <input
+            type="checkbox"
+            checked={updateMergeSelection.has(sourceId)}
+            onChange={(event) => toggleUpdateMergeSelection(sourceId, event.target.checked)}
+            disabled={groupedSourceIds.has(sourceId) || isStandalone}
+          />
+        </td>
+        <td className="px-2 py-2 text-center">
+          {!isGroupedRow ? (
+            <input
+              type="checkbox"
+              title="独立分组"
+              checked={isStandalone}
+              onChange={() => toggleUpdateMergeStandalone(sourceId)}
+            />
+          ) : (
+            <input type="checkbox" disabled checked={false} title="合并组内不可独立分组" />
+          )}
+        </td>
+        <td className="px-2 py-2">
+          <div className="flex items-center gap-1">
+            <input
+              value={source.sourceType === "BAIDU" ? source.remotePath || "" : source.sourceFilePath}
+              onChange={(event) =>
+                updateUpdateSource(
+                  sourceIndex,
+                  source.sourceType === "BAIDU" ? "remotePath" : "sourceFilePath",
+                  event.target.value,
+                )
+              }
+              title={source.sourceType === "BAIDU" ? source.remotePath || "" : source.sourceFilePath}
+              placeholder="视频文件路径（必填）"
+              className="h-8 min-w-0 flex-1 rounded-md border border-black/10 bg-white px-2 text-xs focus:border-[var(--accent)] focus:outline-none"
+            />
+            <button
+              type="button"
+              className="h-8 flex-none rounded-md border border-black/10 bg-white px-2 text-xs font-medium text-[var(--ink)] hover:border-black/20"
+              onClick={() => handleUpdateSelectSourceFile(sourceIndex)}
+            >
+              本地
+            </button>
+            <button
+              type="button"
+              className="h-8 flex-none rounded-md border border-black/10 bg-white px-2 text-xs font-medium text-[var(--ink)] hover:border-black/20"
+              onClick={() => openSourceRemotePicker(sourceIndex)}
+            >
+              网盘
+            </button>
+          </div>
+        </td>
+        <td className="px-2 py-2">
+          <div className="space-y-1">
+            <div className="flex items-center gap-1">
+              <input
+                value={resolveSourceRemoteInput(source)}
+                onChange={(event) => updateUpdateSource(sourceIndex, "remoteBvid", event.target.value)}
+                title={resolveSourceRemoteInput(source)}
+                placeholder="可选：BV号或链接"
+                className="h-8 min-w-0 flex-1 rounded-md border border-black/10 bg-white px-2 text-xs focus:border-[var(--accent)] focus:outline-none"
+              />
+              <button
+                type="button"
+                className="h-8 flex-none rounded-md border border-black/10 bg-white px-2 text-xs font-medium text-[var(--ink)] hover:border-black/20 disabled:cursor-not-allowed disabled:opacity-60"
+                onClick={() =>
+                  isDirectSourceInput(resolveSourceRemoteInput(source))
+                    ? applySourceDownloadUrlBinding("update", sourceIndex)
+                    : handleChooseSourceRemotePart("update", sourceIndex)
+                }
+                disabled={sourcePartPickerLoadingId === source.localId}
+              >
+                {sourcePartPickerLoadingId === source.localId
+                  ? "查询中"
+                  : isDirectSourceInput(resolveSourceRemoteInput(source))
+                    ? "保存"
+                    : "选分P"}
+              </button>
+            </div>
+            {bindingSummary ? (
+              <div className="truncate text-[11px] text-[var(--muted)]" title={bindingSummary}>
+                {bindingSummary}
+              </div>
+            ) : null}
+          </div>
+        </td>
+        <td className="px-2 py-2">
+          <div className="truncate text-xs text-[var(--muted)]" title={partTitleText}>
+            {partTitleText}
+          </div>
+        </td>
+        <td className="px-2 py-2">
+          {isGroupedRow ? (
+            <div className="truncate text-xs text-[var(--muted)]">见合并组标题</div>
+          ) : (
+            <input
+              value={source.uploadPartTitleMode === "CUSTOM" ? source.uploadPartTitle || "" : ""}
+              onChange={(event) => updateUpdateSourceUploadTitle(sourceIndex, event.target.value)}
+              maxLength={80}
+              placeholder={
+                updateSegmentationEnabled
+                  ? "分段自动分P"
+                  : updateUploadTitleHints.sourceTitleMap.get(sourceId) || "P1"
+              }
+              title={updateSegmentationEnabled ? "分段开启时使用自动分P标题" : "留空则按默认序号自动命名"}
+              disabled={updateSegmentationEnabled}
+              className="h-8 w-full rounded-md border border-black/10 bg-white px-2 text-xs focus:border-[var(--accent)] focus:outline-none disabled:cursor-not-allowed disabled:bg-black/5"
+            />
+          )}
+        </td>
+        <td className="px-2 py-2">
+          <input
+            value={source.startTime}
+            onChange={(event) => updateUpdateSourceTime(sourceIndex, "startTime", event.target.value)}
+            onBlur={() => normalizeUpdateSourceTime(sourceIndex, "startTime")}
+            placeholder="00:00:00"
+            className="h-8 w-full rounded-md border border-black/10 bg-white px-2 text-center font-mono text-xs tabular-nums focus:border-[var(--accent)] focus:outline-none"
+          />
+        </td>
+        <td className="px-2 py-2">
+          <input
+            value={source.endTime}
+            onChange={(event) => updateUpdateSourceTime(sourceIndex, "endTime", event.target.value)}
+            onBlur={() => normalizeUpdateSourceTime(sourceIndex, "endTime")}
+            placeholder="00:00:00"
+            className="h-8 w-full rounded-md border border-black/10 bg-white px-2 text-center font-mono text-xs tabular-nums focus:border-[var(--accent)] focus:outline-none"
+          />
+        </td>
+        <td className="px-2 py-2 text-center">
+          <span
+            className={`inline-block rounded-full px-2 py-0.5 text-[11px] font-medium ${
+              groupedSourceIds.has(sourceId)
+                ? "bg-[#EAF1FF] text-[#1F4FB8]"
+                : isStandalone
+                  ? "bg-[#E8F5EE] text-[#1F7A45]"
+                  : "bg-black/5 text-[var(--muted)]"
+            }`}
+          >
+            {groupedSourceIds.has(sourceId) ? "已合并" : isStandalone ? "独立" : "未合并"}
+          </span>
+        </td>
+        <td className="px-2 py-2">
+          <div className="flex items-center justify-center gap-1">
+            <button
+              type="button"
+              className="h-7 rounded-md border border-black/10 bg-white px-2 text-[11px] font-medium text-[var(--ink)] hover:border-black/20"
+              onClick={() => duplicateUpdateSource(sourceIndex)}
+            >
+              复制
+            </button>
+            <button
+              type="button"
+              className="h-7 rounded-md border border-[#E5B4AE] bg-white px-2 text-[11px] font-medium text-[#B42318] hover:bg-red-50"
+              onClick={() => removeUpdateSource(sourceIndex)}
+            >
+              删除
+            </button>
+          </div>
+        </td>
+      </tr>
+    );
+  };
 
   const closeUpdateModal = () => {
     setSubmissionView("list");
@@ -177,36 +549,32 @@ export default function SubmissionUpdateView({
   };
 
   const addUpdateSource = () => {
-    setUpdateSourceVideos((prev) => {
-      const next = [...prev, emptySource(prev.length)];
-      setUpdateMergeItems((items) => syncMergeItemsWithSources(next, items));
-      return next;
-    });
+    const next = [...updateSourceVideos, emptySource(updateSourceVideos.length)];
+    setUpdateSourceVideos(next);
+    setUpdateMergeItems((items) => syncMergeItemsWithSources(next, items));
   };
 
   const duplicateUpdateSource = (index) => {
-    setUpdateSourceVideos((prev) => {
-      const target = prev[index];
-      if (!target) {
-        return prev;
+    const target = updateSourceVideos[index];
+    if (!target) {
+      return;
+    }
+    const next = insertSourceBelow(updateSourceVideos, index, target);
+    const clonedSource = next[index + 1];
+    setUpdateSourceVideos(next);
+    setUpdateMergeItems((items) => {
+      const inserted =
+        clonedSource?.localId && target.localId
+          ? insertMergeItemClone(items, target.localId, clonedSource.localId)
+          : items;
+      return syncMergeItemsWithSources(next, inserted);
+    });
+    setUpdateMergeSelection((selection) => {
+      const nextSelection = new Set(selection);
+      if (clonedSource?.localId) {
+        nextSelection.delete(clonedSource.localId);
       }
-      const next = insertSourceBelow(prev, index, target);
-      const clonedSource = next[index + 1];
-      setUpdateMergeItems((items) => {
-        let merged = syncMergeItemsWithSources(next, items);
-        if (clonedSource?.localId && target.localId) {
-          merged = insertMergeItemClone(merged, target.localId, clonedSource.localId);
-        }
-        return merged;
-      });
-      setUpdateMergeSelection((selection) => {
-        const nextSelection = new Set(selection);
-        if (clonedSource?.localId) {
-          nextSelection.delete(clonedSource.localId);
-        }
-        return nextSelection;
-      });
-      return next;
+      return nextSelection;
     });
   };
 
@@ -598,262 +966,150 @@ export default function SubmissionUpdateView({
                   </div>
                   <div className="flex flex-wrap gap-2">
                     <button
+                      type="button"
                       className="rounded-full border border-black/10 bg-white px-3 py-1 text-xs font-semibold text-[var(--ink)]"
                       onClick={openUpdateImportModal}
                     >
                       导入视频
                     </button>
                     <button
-                      className="rounded-full border border-black/10 bg-white px-3 py-1 text-xs font-semibold text-[var(--ink)]"
-                      onClick={createUpdateMergeGroup}
-                    >
-                      创建合并组
-                    </button>
-                    <button
+                      type="button"
                       className="rounded-full bg-[var(--accent)] px-3 py-1 text-xs font-semibold text-white"
                       onClick={addUpdateSource}
                     >
                       添加视频
                     </button>
+                    <button
+                      type="button"
+                      className="rounded-full border border-black/10 bg-white px-3 py-1 text-xs font-semibold text-[var(--ink)] disabled:cursor-not-allowed disabled:opacity-60"
+                      onClick={createUpdateMergeGroup}
+                      disabled={updateMergeSelection.size < 2}
+                    >
+                      创建合并组
+                    </button>
                   </div>
                 </div>
-                <div className="mt-3 overflow-hidden rounded-xl border border-black/5">
-                  <table className="w-full text-left text-sm">
-                    <thead className="bg-black/5 text-xs uppercase tracking-[0.2em] text-[var(--muted)]">
+                <div className="mt-3 overflow-x-auto rounded-xl border border-black/10 bg-white">
+                  <table className="w-full min-w-[1228px] table-fixed text-left text-xs">
+                    {renderTableColGroup()}
+                    <thead className="bg-black/[0.04] text-[11px] font-semibold text-[var(--muted)]">
                       <tr>
-                        <th className="px-4 py-2">序号</th>
-                        <th className="px-4 py-2">视频文件（必填）</th>
-                        <th className="px-4 py-2">BV号或下载链接</th>
-                        <th className="px-4 py-2">分P标题</th>
-                        <th className="px-4 py-2">上传分P标题</th>
-                        <th className="px-4 py-2">开始时间</th>
-                        <th className="px-4 py-2">结束时间</th>
-                        <th className="px-4 py-2">合并</th>
-                        <th className="px-4 py-2">独立分组</th>
-                        <th className="px-4 py-2">合并状态</th>
-                        <th className="px-4 py-2">操作</th>
+                        <th className="px-2 py-2.5 text-center">序号</th>
+                        <th className="px-2 py-2.5 text-center">选择</th>
+                        <th className="px-2 py-2.5 text-center">独立分组</th>
+                        <th className="px-2 py-2.5">视频文件 / 网盘路径</th>
+                        <th className="px-2 py-2.5">BV号或下载链接</th>
+                        <th className="px-2 py-2.5">分P标题</th>
+                        <th className="px-2 py-2.5">上传分P标题</th>
+                        <th className="px-2 py-2.5 text-center">开始时间</th>
+                        <th className="px-2 py-2.5 text-center">结束时间</th>
+                        <th className="px-2 py-2.5 text-center">状态</th>
+                        <th className="px-2 py-2.5 text-center">操作</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {updateSourceVideos.map((item, index) => (
-                        <tr
-                          key={item.localId || `update-source-${index}`}
-                          className="border-t border-black/5"
-                        >
-                          <td className="px-4 py-2 text-[var(--muted)]">{index + 1}</td>
-                          <td className="px-4 py-2">
-                            <div className="flex flex-wrap gap-2">
-                              <input
-                                value={item.sourceFilePath}
-                                onChange={(event) =>
-                                  updateUpdateSource(index, "sourceFilePath", event.target.value)
-                                }
-                                placeholder="请输入视频文件路径（必填）"
-                                className="w-full flex-1 rounded-lg border border-black/10 bg-white/80 px-3 py-2 text-sm focus:border-[var(--accent)] focus:outline-none"
-                              />
-                              <button
-                                className="rounded-lg border border-black/10 bg-white px-3 py-2 text-xs font-semibold text-[var(--ink)]"
-                                onClick={() => handleUpdateSelectSourceFile(index)}
-                              >
-                                选择
-                              </button>
-                            </div>
-                          </td>
-                          <td className="px-4 py-2">
-                            <div className="space-y-2">
-                              <div className="flex flex-wrap gap-2">
-                                <input
-                                  value={resolveSourceRemoteInput(item)}
-                                  onChange={(event) =>
-                                    updateUpdateSource(index, "remoteBvid", event.target.value)
-                                  }
-                                  placeholder="可选，填写源视频 BV 号或下载链接"
-                                  className="w-full flex-1 rounded-lg border border-black/10 bg-white/80 px-3 py-2 text-sm focus:border-[var(--accent)] focus:outline-none"
-                                />
-                                <button
-                                  type="button"
-                                  className="rounded-lg border border-black/10 bg-white px-3 py-2 text-xs font-semibold text-[var(--ink)] disabled:cursor-not-allowed disabled:opacity-60"
-                                  onClick={() =>
-                                    isDirectSourceInput(resolveSourceRemoteInput(item))
-                                      ? applySourceDownloadUrlBinding("update", index)
-                                      : handleChooseSourceRemotePart("update", index)
-                                  }
-                                  disabled={sourcePartPickerLoadingId === item.localId}
-                                >
-                                  {sourcePartPickerLoadingId === item.localId
-                                    ? "查询中"
-                                    : isDirectSourceInput(resolveSourceRemoteInput(item))
-                                      ? "保存"
-                                      : "选择分P"}
-                                </button>
-                              </div>
-                              {formatSourceBindingSummary(item) ? (
-                                <div className="text-xs text-[var(--muted)]">
-                                  {formatSourceBindingSummary(item)}
-                                </div>
-                              ) : null}
-                            </div>
-                          </td>
-                          <td className="px-4 py-2 text-[var(--muted)]">
-                            {item.remotePartTitle ||
-                              (item.remoteBvid
-                                ? "未指定分P"
-                                : item.remoteVideoUrl
-                                  ? "下载链接"
-                                  : "-")}
-                          </td>
-                          <td className="px-4 py-2">
-                            <input
-                              value={
-                                item.uploadPartTitleMode === "CUSTOM"
-                                  ? item.uploadPartTitle || ""
-                                  : ""
-                              }
-                              onChange={(event) =>
-                                updateUpdateSourceUploadTitle(index, event.target.value)
-                              }
-                              maxLength={80}
-                              placeholder={
-                                updateSegmentationEnabled ? "分段开启时自动分P" : `P${index + 1}`
-                              }
-                              title={
-                                updateSegmentationEnabled ? "分段开启时使用自动分P标题" : ""
-                              }
-                              disabled={updateSegmentationEnabled}
-                              className="w-32 rounded-lg border border-black/10 bg-white/80 px-3 py-2 text-sm focus:border-[var(--accent)] focus:outline-none disabled:cursor-not-allowed disabled:bg-black/5"
-                            />
-                          </td>
-                          <td className="px-4 py-2">
-                            <input
-                              value={item.startTime}
-                              onChange={(event) =>
-                                updateUpdateSourceTime(index, "startTime", event.target.value)
-                              }
-                              onBlur={() => normalizeUpdateSourceTime(index, "startTime")}
-                              placeholder="00:00:00"
-                              className="w-full rounded-lg border border-black/10 bg-white/80 px-3 py-2 text-sm focus:border-[var(--accent)] focus:outline-none"
-                            />
-                          </td>
-                          <td className="px-4 py-2">
-                            <input
-                              value={item.endTime}
-                              onChange={(event) =>
-                                updateUpdateSourceTime(index, "endTime", event.target.value)
-                              }
-                              onBlur={() => normalizeUpdateSourceTime(index, "endTime")}
-                              placeholder="00:00:00"
-                              className="w-full rounded-lg border border-black/10 bg-white/80 px-3 py-2 text-sm focus:border-[var(--accent)] focus:outline-none"
-                            />
-                          </td>
-                          <td className="px-4 py-2">
-                            <input
-                              type="checkbox"
-                              checked={updateMergeSelection.has(item.localId)}
-                              onChange={(event) =>
-                                toggleUpdateMergeSelection(item.localId, event.target.checked)
-                              }
-                              disabled={
-                                buildGroupedSourceIdSet(updateMergeItems).has(item.localId) ||
-                                updateMergeItems.some(
-                                  (candidate) =>
-                                    candidate.type === "SOURCE" &&
-                                    candidate.sourceId === item.localId &&
-                                    candidate.standalone,
-                                )
-                              }
-                            />
-                          </td>
-                          <td className="px-4 py-2">
-                            <input
-                              type="checkbox"
-                              title="独立分组"
-                              checked={
-                                updateMergeItems.find(
-                                  (candidate) =>
-                                    candidate.type === "SOURCE" &&
-                                    candidate.sourceId === item.localId,
-                                )?.standalone || false
-                              }
-                              onChange={() => toggleUpdateMergeStandalone(item.localId)}
-                              disabled={buildGroupedSourceIdSet(updateMergeItems).has(item.localId)}
-                            />
-                          </td>
-                          <td className="px-4 py-2 text-[var(--muted)]">
-                            {buildGroupedSourceIdSet(updateMergeItems).has(item.localId)
-                              ? "已加入合并组"
-                              : updateMergeItems.find(
-                                    (candidate) =>
-                                      candidate.type === "SOURCE" &&
-                                      candidate.sourceId === item.localId &&
-                                      candidate.standalone,
-                                  )?.standalone
-                                ? "独立分组"
-                                : "未配置"}
-                          </td>
-                          <td className="px-4 py-2">
-                            <div className="flex flex-wrap gap-2">
-                              <button
-                                className="rounded-full border border-black/10 bg-white px-2 py-1 text-xs font-semibold text-[var(--ink)]"
-                                onClick={() => duplicateUpdateSource(index)}
-                              >
-                                复制
-                              </button>
-                              <button
-                                className="rounded-full border border-black/10 bg-white px-2 py-1 text-xs font-semibold text-[var(--ink)]"
-                                onClick={() => removeUpdateSource(index)}
-                              >
-                                删除
-                              </button>
-                            </div>
+                      {updateMergeItems.length === 0 ? (
+                        <tr>
+                          <td className="px-4 py-4 text-center text-xs text-[var(--muted)]" colSpan={11}>
+                            暂无配置，请点击右上角「添加视频」或「导入视频」
                           </td>
                         </tr>
-                      ))}
+                      ) : (
+                        updateMergeItems.map((item, index) => {
+                          if (item.type === "GROUP") {
+                            const groupSources = (item.sourceIds || []).filter(
+                              (sourceId) => resolveUpdateSourceIndexById(sourceId) >= 0,
+                            );
+                            if (groupSources.length === 0) {
+                              return null;
+                            }
+                            return (
+                              <tr
+                                key={`update-merge-group-${item.id}`}
+                                data-update-merge-item-id={item.id}
+                                className="border-t border-black/10"
+                              >
+                                <td className="p-0" colSpan={11}>
+                                  <div className="border-y-2 border-[var(--accent)]/35 bg-[var(--accent)]/[0.02]">
+                                    <div
+                                      className="flex cursor-grab items-center justify-between border-b border-[var(--accent)]/25 bg-[var(--accent)]/10 px-3 py-1.5 text-xs text-[var(--muted)]"
+                                      onPointerDown={(event) =>
+                                        handleUpdateMergeItemPointerDown(event, item.id)
+                                      }
+                                      style={{ touchAction: "none" }}
+                                    >
+                                      <div className="flex items-center gap-2.5">
+                                        <span className="select-none text-sm text-[var(--ink)]">≡</span>
+                                        <span className="font-semibold text-[var(--ink)]">
+                                          合并组 {index + 1}
+                                        </span>
+                                        <span className="rounded-full bg-white/80 px-2 py-0.5 text-[11px] text-[var(--muted)]">
+                                          {groupSources.length} 个视频
+                                        </span>
+                                        <span className="text-[var(--muted)]">上传分P标题</span>
+                                        <input
+                                          value={
+                                            item.uploadPartTitleMode === "CUSTOM"
+                                              ? item.uploadPartTitle || ""
+                                              : ""
+                                          }
+                                          onChange={(event) =>
+                                            updateUpdateMergeGroupTitle(item.id, event.target.value)
+                                          }
+                                          onPointerDown={(event) => event.stopPropagation()}
+                                          maxLength={80}
+                                          placeholder={
+                                            updateSegmentationEnabled
+                                              ? "分段开启时自动分P"
+                                              : updateUploadTitleHints.groupTitleMap.get(item.id) || "P1"
+                                          }
+                                          title={
+                                            updateSegmentationEnabled
+                                              ? "分段开启时使用自动分P标题"
+                                              : "留空则按默认序号自动命名"
+                                          }
+                                          disabled={updateSegmentationEnabled}
+                                          className="h-7 w-44 rounded-md border border-black/10 bg-white px-2 text-xs text-[var(--ink)] focus:border-[var(--accent)] focus:outline-none disabled:cursor-not-allowed disabled:bg-black/5"
+                                        />
+                                      </div>
+                                      <button
+                                        type="button"
+                                        className="h-7 rounded-md border border-black/10 bg-white px-2.5 text-xs font-medium text-[var(--ink)] hover:border-black/20"
+                                        onPointerDown={(event) => event.stopPropagation()}
+                                        onClick={(event) => {
+                                          event.stopPropagation();
+                                          releaseUpdateMergeGroup(item.id);
+                                        }}
+                                      >
+                                        解绑合并组
+                                      </button>
+                                    </div>
+                                    <table className="w-full table-fixed text-left text-xs">
+                                      {renderTableColGroup()}
+                                      <tbody>
+                                        {groupSources.map((sourceId, innerIndex) =>
+                                          renderUpdateMergeSourceRow({
+                                            sourceId,
+                                            displayIndex: `${index + 1}.${innerIndex + 1}`,
+                                            groupId: item.id,
+                                          }),
+                                        )}
+                                      </tbody>
+                                    </table>
+                                  </div>
+                                </td>
+                              </tr>
+                            );
+                          }
+                          return renderUpdateMergeSourceRow({
+                            sourceId: item.sourceId,
+                            displayIndex: index + 1,
+                            mergeItemId: item.id,
+                          });
+                        })
+                      )}
                     </tbody>
                   </table>
-                </div>
-                <div className="mt-3 rounded-xl border border-black/5 bg-white/80 p-3">
-                  <div className="text-xs uppercase tracking-[0.2em] text-[var(--muted)]">
-                    合并配置
-                  </div>
-                  <div className="mt-2 space-y-2 text-xs text-[var(--ink)]">
-                    {updateMergeItems.filter((item) => item.type === "GROUP").length === 0 ? (
-                      <div className="text-[var(--muted)]">当前未创建合并组</div>
-                    ) : (
-                      updateMergeItems
-                        .filter((item) => item.type === "GROUP")
-                        .map((group, groupIndex) => {
-                          const sourceNames = (group.sourceIds || [])
-                            .map((sourceId) => {
-                              const source = updateSourceVideos.find((item) => item.localId === sourceId);
-                              return (
-                                String(source?.remotePartTitle || "").trim() ||
-                                String(source?.sourceFilePath || "").split(/[\\/]/).pop() ||
-                                sourceId
-                              );
-                            })
-                            .join("，");
-                          return (
-                            <div
-                              key={group.id}
-                              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-black/10 bg-white px-3 py-2"
-                            >
-                              <div>
-                                <div className="font-semibold text-[var(--ink)]">
-                                  合并组 {groupIndex + 1}
-                                </div>
-                                <div className="text-[var(--muted)]">{sourceNames || "-"}</div>
-                              </div>
-                              <button
-                                className="rounded-full border border-black/10 bg-white px-3 py-1 font-semibold text-[var(--ink)]"
-                                onClick={() => releaseUpdateMergeGroup(group.id)}
-                              >
-                                解除合并
-                              </button>
-                            </div>
-                          );
-                        })
-                    )}
-                  </div>
                 </div>
               </div>
             </div>

@@ -207,6 +207,21 @@ pub(super) fn build_merge_groups_config_value(groups: &[MergeGroupPlan]) -> Valu
                     Value::Number(Number::from(group.order.max(1).max(group_index as i64 + 1))),
                 );
                 group_map.insert("sources".to_string(), Value::Array(sources));
+                if let Some(title) = group
+                    .upload_part_title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                {
+                    group_map.insert(
+                        "uploadPartTitle".to_string(),
+                        Value::String(title.to_string()),
+                    );
+                    group_map.insert(
+                        "uploadPartTitleMode".to_string(),
+                        Value::String("CUSTOM".to_string()),
+                    );
+                }
                 Value::Object(group_map)
             })
             .collect(),
