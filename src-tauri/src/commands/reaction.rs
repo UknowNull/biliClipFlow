@@ -317,24 +317,135 @@ pub fn reaction_item_pieces(state: State<'_, AppState>, task_id: i64, item_ids: 
     ApiResponse::success(out)
 }
 
-/// 评阅页直接播放用：整场录播的文件及其在场次时间轴上的起止
+/// 评阅页直接播放用：整场录播的文件及其在场次时间轴上的起止，url 为本机视频服务地址。
+/// flv（刚录完还没转成 mp4 或转换失败的分段）先转封装成 mp4 缓存再播放，不重新编码
 #[tauri::command(async)]
-pub fn reaction_record_files(state: State<'_, AppState>, room_id: String, record_ids: Vec<i64>) -> ApiResponse<Value> {
+pub fn reaction_record_files(app: tauri::AppHandle, state: State<'_, AppState>, room_id: String, record_ids: Vec<i64>) -> ApiResponse<Value> {
+    use tauri::Manager;
     let ids = normalize_record_ids(&record_ids);
     if room_id.trim().is_empty() || ids.is_empty() {
         return ApiResponse::error("参数无效");
     }
-    match reaction::session_segments(&state.db, room_id.trim(), &ids, Some(state.app_log_path.as_path())) {
+    let segs = match reaction::session_segments(&state.db, room_id.trim(), &ids, Some(state.app_log_path.as_path())) {
         // 缺文件时时间轴基准会变，播放位置会和区间错位
-        Ok(segs) if !segs.is_empty() && segs.len() == ids.len() => ApiResponse::success(Value::Array(
-            segs.iter()
-                .map(|s| json!({ "recordId": s.record_id, "path": s.file_path, "offsetStart": s.offset_start, "offsetEnd": s.offset_end }))
-                .collect(),
-        )),
-        Ok(segs) if !segs.is_empty() => ApiResponse::error(format!("这场直播有 {} 个录播文件已不存在，无法播放整场录播", ids.len() - segs.len())),
-        Ok(_) => ApiResponse::error("录播文件已不存在"),
-        Err(err) => ApiResponse::error(err),
+        Ok(segs) if !segs.is_empty() && segs.len() == ids.len() => segs,
+        Ok(segs) if !segs.is_empty() => return ApiResponse::error(format!("这场直播有 {} 个录播文件已不存在，无法播放整场录播", ids.len() - segs.len())),
+        Ok(_) => return ApiResponse::error("录播文件已不存在"),
+        Err(err) => return ApiResponse::error(err),
+    };
+    let cache = match app.path().app_cache_dir() {
+        Ok(dir) => dir.join("reaction-play"),
+        Err(err) => return ApiResponse::error(format!("无法定位缓存目录: {}", err)),
+    };
+    clean_play_cache(&cache);
+    let mut out = Vec::new();
+    for s in &segs {
+        let src = std::path::PathBuf::from(&s.file_path);
+        let playable = matches!(src.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(), Some("mp4" | "m4v" | "mov"));
+        let play = if playable {
+            src.clone()
+        } else {
+            match remux_for_play(&src, &cache, s.record_id) {
+                Ok(p) => p,
+                Err(err) => return ApiResponse::error(err),
+            }
+        };
+        let url = match crate::media_server::url_for(&play) {
+            Ok(u) => u,
+            Err(err) => return ApiResponse::error(err),
+        };
+        out.push(json!({ "recordId": s.record_id, "path": s.file_path, "url": url, "offsetStart": s.offset_start, "offsetEnd": s.offset_end }));
     }
+    ApiResponse::success(Value::Array(out))
+}
+
+/// 播放缓存保留天数：原 flv 一般很快会被录制流程转成 mp4，缓存只是过渡
+const PLAY_CACHE_DAYS: u64 = 3;
+
+fn clean_play_cache(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let ttl = std::time::Duration::from_secs(PLAY_CACHE_DAYS * 86400);
+    for entry in entries.flatten() {
+        let old = entry.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).map_or(false, |age| age > ttl);
+        if old {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// 同一缓存文件同时只允许一个转换在跑，其余调用等它完成后直接复用
+static REMUXING: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+static REMUX_DONE: std::sync::Condvar = std::sync::Condvar::new();
+
+/// flv 转封装成 mp4（只换容器，几秒内完成）；源文件变化（大小、修改时间）后重新生成
+fn remux_for_play(src: &std::path::Path, cache: &std::path::Path, record_id: i64) -> Result<std::path::PathBuf, String> {
+    let meta = std::fs::metadata(src).map_err(|e| format!("读取录播文件失败: {}", e))?;
+    let modified = meta.modified().ok();
+    // 还在写入的分段转出来只是半截快照，直接让页面退回预览模式
+    if modified.and_then(|t| t.elapsed().ok()).map_or(false, |age| age.as_secs() < 30) {
+        return Err("有录播分段仍在写入，暂时无法播放整场录播".to_string());
+    }
+    let mtime = modified.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+    std::fs::create_dir_all(cache).map_err(|e| format!("创建播放缓存目录失败: {}", e))?;
+    let target = cache.join(format!("{}_{}_{}.mp4", record_id, meta.len(), mtime));
+
+    let mut busy = REMUXING.lock().map_err(|_| "播放缓存状态异常".to_string())?;
+    while busy.contains(&target) {
+        busy = REMUX_DONE.wait(busy).map_err(|_| "播放缓存状态异常".to_string())?;
+    }
+    if target.exists() {
+        return Ok(target);
+    }
+    busy.push(target.clone());
+    drop(busy);
+    let result = remux_file(src, &target);
+    if let Ok(mut busy) = REMUXING.lock() {
+        busy.retain(|p| p != &target);
+    }
+    REMUX_DONE.notify_all();
+    result?;
+    // 同一分段的旧缓存（源文件变化前生成的）不再需要
+    if let Ok(entries) = std::fs::read_dir(cache) {
+        let prefix = format!("{}_", record_id);
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path != target && entry.file_name().to_string_lossy().starts_with(&prefix) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+    Ok(target)
+}
+
+fn remux_file(src: &std::path::Path, target: &std::path::Path) -> Result<(), String> {
+    let tmp = target.with_extension(format!("{}.part.mp4", uuid::Uuid::new_v4().simple()));
+    let src_text = src.to_string_lossy().to_string();
+    // HEVC 写成 hvc1 标签，系统播放器才认
+    let hevc = crate::ffmpeg::run_ffprobe_capture(
+        &["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name", "-of", "csv=p=0", &src_text].map(String::from),
+    )
+    .map(|(out, _)| out.trim() == "hevc")
+    .unwrap_or(false);
+    // 时间戳处理与录制端转封装一致，保证和录制端将来转出的 mp4 时间轴对齐
+    let mut args: Vec<String> = [
+        "-hide_banner", "-loglevel", "error", "-y", "-nostdin", "-fflags", "+genpts",
+        "-i", &src_text, "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
+        "-avoid_negative_ts", "make_zero", "-movflags", "+faststart",
+    ]
+    .map(String::from)
+    .to_vec();
+    if hevc {
+        args.extend(["-tag:v".to_string(), "hvc1".to_string()]);
+    }
+    args.push(tmp.to_string_lossy().to_string());
+    if let Err(e) = crate::ffmpeg::run_ffmpeg(&args) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("flv 录播转换为可播放格式失败: {}", e));
+    }
+    std::fs::rename(&tmp, target).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("保存播放缓存失败: {}", e)
+    })
 }
 
 /// 投稿模板与可追加的投稿：取该主播录播投过的、标题带《》的观影投稿。

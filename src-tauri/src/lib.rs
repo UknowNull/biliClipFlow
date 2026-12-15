@@ -19,6 +19,7 @@ mod db;
 mod ffmpeg;
 mod highlight;
 mod live_recorder;
+mod media_server;
 mod login_refresh;
 mod login_store;
 mod path_store;

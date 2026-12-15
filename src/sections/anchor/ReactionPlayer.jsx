@@ -4,13 +4,13 @@ import { invokeCommand } from "../../lib/tauri";
 import { btn } from "./reactionButtons";
 
 // Reaction 评阅的播放器：直接播放整场录播文件（多个文件按场次时间轴首尾相接），
-// 底部进度条覆盖整场，拖动时画面跟着变；录播不是浏览器能播的格式（如 flv）时，退回按需生成几分钟预览片段。
+// 底部进度条覆盖整场，拖动时画面跟着变。文件经本机视频服务按 Range 读取；flv 分段由后端先转封装成 mp4 缓存。
+// 整场无法直接播放（文件缺失、转换失败、播放出错）时，退回按需生成几分钟预览片段。
 
 const hms = (sec) => {
   const s = Math.max(0, Math.floor(sec || 0));
   return `${String(Math.floor(s / 3600)).padStart(2, "0")}:${String(Math.floor((s % 3600) / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
 };
-const PLAYABLE = /\.(mp4|m4v|mov)$/i;
 
 const ReactionPlayer = forwardRef(function ReactionPlayer({ roomId, recordIds, sessionSecs, t, onTime }, ref) {
   const [files, setFiles] = useState(null); // null：读取中；[]：不能直接播放
@@ -46,9 +46,9 @@ const ReactionPlayer = forwardRef(function ReactionPlayer({ roomId, recordIds, s
     invokeCommand("reaction_record_files", { roomId, recordIds })
       .then((list) => {
         if (!alive) return;
-        const ok = (list || []).length > 0 && list.every((f) => PLAYABLE.test(f.path));
+        const ok = (list || []).length > 0 && list.every((f) => f.url);
         setFiles(ok ? list : []);
-        if (!ok) setNotice("这场录播不是软件内能直接播放的格式");
+        if (!ok) setNotice("没有可播放的录播文件");
       })
       .catch((err) => {
         if (!alive) return;
@@ -175,7 +175,7 @@ const ReactionPlayer = forwardRef(function ReactionPlayer({ roomId, recordIds, s
     else v.pause();
   };
 
-  const src = direct ? files[fileIdx] && convertFileSrc(files[fileIdx].path) : preview && convertFileSrc(preview.path);
+  const src = direct ? files[fileIdx]?.url : preview && convertFileSrc(preview.path);
   const pct = Math.min(100, Math.max(0, (t / sessionSecs) * 100));
 
   return (
@@ -230,7 +230,7 @@ const ReactionPlayer = forwardRef(function ReactionPlayer({ roomId, recordIds, s
           />
         ) : (
           <div className="absolute inset-0 flex items-center justify-center text-sm text-[#C9CDD6]">
-            {files === null ? "正在读取录播…" : loading ? "正在生成预览…" : error || "点进度条或时间轴开始播放"}
+            {files === null ? "正在准备录播（flv 分段首次打开需要转换，稍等）…" : loading ? "正在生成预览…" : error || "点进度条或时间轴开始播放"}
           </div>
         )}
       </div>
