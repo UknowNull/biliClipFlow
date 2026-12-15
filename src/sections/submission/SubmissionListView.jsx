@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   buildMergeItemsFromSources,
   canConfirmRemoteMissing,
@@ -22,6 +22,7 @@ import { formatDateTime } from "../../lib/format";
 import LoadingButton from "../../components/LoadingButton";
 
 export default function SubmissionListView({
+  embed,
   applyDetailToForm,
   bilibiliAccounts,
   clearEditUploadCache,
@@ -363,6 +364,34 @@ export default function SubmissionListView({
     await Promise.all([loadPartitions(effectiveUid), loadCollections(effectiveUid)]);
     await loadBaiduSyncSettings();
   };
+
+  // 嵌入模式：挂载后直接打开新增/追加表单，再由调用方预填
+  const embedStarted = useRef(false);
+  useEffect(() => {
+    if (!embed || embedStarted.current) return;
+    embedStarted.current = true;
+    (async () => {
+      if (embed.mode === "update") {
+        await openUpdateModal(embed.target);
+        embed.fill({
+          setSources: setUpdateSourceVideos,
+          setMergeItems: setUpdateMergeItems,
+          setSegmentationEnabled: setUpdateSegmentationEnabled,
+          setWorkflowConfig: setUpdateWorkflowConfig,
+        });
+      } else {
+        await openCreateView();
+        embed.fill({
+          setTaskForm,
+          setTags,
+          setSources: setSourceVideos,
+          setMergeItems,
+          setSegmentationEnabled,
+          setWorkflowConfig,
+        });
+      }
+    })().catch((error) => setMessage(error?.message || "打开投稿表单失败"));
+  }, [embed]);
 
   const openRemoteImportDialog = () => {
     setRemoteImportDialogOpen(true);
@@ -1890,7 +1919,7 @@ export default function SubmissionListView({
     .filter((task) => isRemoteRejected(task))
     .map((task) => task.taskId);
 
-  if (!(submissionView === "list")) {
+  if (embed || !(submissionView === "list")) {
     return null;
   }
 

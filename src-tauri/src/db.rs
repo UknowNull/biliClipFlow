@@ -313,6 +313,9 @@ impl Db {
         );
         // 主播的转写纠错表（JSON 数组），见 highlight::corrections
         let _ = conn.execute("ALTER TABLE live_room_settings ADD COLUMN asr_corrections TEXT", []);
+        // 主播级 Reaction 模式开关（直播结束后自动识别观看区间），auto_reaction_since 为开启时间
+        let _ = conn.execute("ALTER TABLE live_room_settings ADD COLUMN auto_reaction INTEGER", []);
+        let _ = conn.execute("ALTER TABLE live_room_settings ADD COLUMN auto_reaction_since TEXT", []);
         let _ = conn.execute(
             "ALTER TABLE live_record_task ADD COLUMN remux_status TEXT",
             [],

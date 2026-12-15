@@ -38,6 +38,8 @@ export default function SubmissionSection({
   activeBilibiliUid = "",
   onAuthChange,
   onRefreshBaiduStatus,
+  // 嵌入模式（如 Reaction 评阅投稿）：直接打开新增/追加表单并预填，返回即关闭，提交成功回调 onDone(投稿任务ID)
+  embed = null,
 }) {
   const [taskForm, setTaskForm] = useState({
     title: "",
@@ -729,6 +731,10 @@ export default function SubmissionSection({
   };
 
   const backToList = () => {
+    if (embed) {
+      embed.onCancel();
+      return;
+    }
     if (submissionView === "edit") {
       const taskId = selectedTask?.task?.taskId || lastEditTaskIdRef.current;
       if (taskId) {
@@ -3493,6 +3499,7 @@ export default function SubmissionSection({
   return (
     <div className="space-y-6">
       <SubmissionCreateView
+        embed={embed}
         addSource={addSource}
         applySourceDownloadUrlBinding={applySourceDownloadUrlBinding}
         applyUploadTitle={applyUploadTitle}
@@ -3666,6 +3673,7 @@ export default function SubmissionSection({
       ) : null}
 
       <SubmissionUpdateView
+        embed={embed}
         applySourceDownloadUrlBinding={applySourceDownloadUrlBinding}
         applyUploadTitle={applyUploadTitle}
         backToList={backToList}
@@ -3863,6 +3871,7 @@ export default function SubmissionSection({
       ) : null}
 
       <SubmissionListView
+        embed={embed}
         applyDetailToForm={applyDetailToForm}
         bilibiliAccounts={bilibiliAccounts}
         clearEditUploadCache={clearEditUploadCache}

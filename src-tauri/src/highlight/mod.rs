@@ -10,6 +10,7 @@ pub mod cutter;
 pub mod danmaku;
 pub mod dm_match;
 pub mod llm;
+pub mod reaction;
 pub mod settings;
 pub mod signals;
 pub mod speaker;
@@ -50,6 +51,12 @@ pub struct ClipContext {
 
 static QUEUE: OnceLock<UnboundedSender<i64>> = OnceLock::new();
 
+/// 自动切片与 Reaction 分析共用的串行锁：两者都要整场解码与语音识别，同时跑会和录制抢 CPU
+pub(crate) fn heavy_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 /// 语音模型目录：配置为空时用应用数据目录下 models/asr
 pub fn model_dir(app_data_dir: &Path, asr: &settings::AsrSettings) -> PathBuf {
     let custom = asr.local_model_dir.trim();
@@ -82,6 +89,7 @@ pub fn start(ctx: ClipContext) {
     for id in pending {
         enqueue(id);
     }
+    reaction::start(Arc::clone(&ctx));
     let scanner = Arc::clone(&ctx);
     tauri::async_runtime::spawn(async move {
         loop {
@@ -158,6 +166,7 @@ fn set_stage(db: &Db, task_id: i64, stage: &str, progress: f64) {
 }
 
 async fn run_task_guarded(ctx: &Arc<ClipContext>, task_id: i64) {
+    let _guard = heavy_lock().lock().await;
     append_log(&ctx.app_log_path, &format!("auto_clip_task_start task_id={}", task_id));
     let usage_start = llm::usage_snapshot();
     let result = run_task(ctx, task_id).await;
@@ -294,79 +303,8 @@ async fn run_task(ctx: &Arc<ClipContext>, task_id: i64) -> Result<(usize, Vec<St
     // 整场语音识别（带缓存）
     let clips_dir = resolve_clips_dir(&segs[0].file_path)?;
     let mdir = model_dir(&ctx.app_data_dir, &cfg.asr);
-    let mut pass: Option<FullPass> = None;
-    let srt = {
-        let files: Vec<AudioFile> = segs.iter().map(|s| AudioFile { path: &s.file_path, offset_start: s.offset_start as f64 }).collect();
-        asr::srt_pass(&files)
-    };
-    if let Some(p) = srt {
-        // 每段录播都有 SRT：直接用作转写，写进识别缓存（评阅页读同一份）
-        let cache = clips_dir.join(".cache").join(format!("asr_{}_{}.json", ASR_CACHE_VERSION, record_ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join("-")));
-        if let Some(parent) = cache.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(&cache, serde_json::to_vec(&p).unwrap_or_default());
-        append_log(&ctx.app_log_path, &format!("auto_clip_srt task_id={} segments={}", task_id, p.segments.len()));
-        pass = Some(p);
-    } else if cfg.asr.mode == "local" && asr::models_ready(&mdir) {
-        set_stage(&db, task_id, "ASR", 1.0);
-        let cache = clips_dir.join(".cache").join(format!("asr_{}_{}.json", ASR_CACHE_VERSION, record_ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join("-")));
-        let files: Vec<(String, f64)> = segs.iter().map(|s| (s.file_path.clone(), s.offset_start as f64)).collect();
-        let (db2, mdir2, threads) = (Arc::clone(&db), mdir.clone(), cfg.asr.threads);
-        pass = Some(
-            blocking(move || {
-                if let Some(cached) = std::fs::read(&cache).ok().and_then(|b| serde_json::from_slice::<FullPass>(&b).ok()) {
-                    return Ok(cached);
-                }
-                let audio: Vec<AudioFile> = files.iter().map(|(p, o)| AudioFile { path: p, offset_start: *o }).collect();
-                let mut last = 0.0;
-                let result = asr::full_pass(&mdir2, threads, &audio, session_secs, &|| false, &mut |done| {
-                    let pct = 1.0 + 59.0 * (done / session_secs.max(1.0)).min(1.0);
-                    if pct - last >= 1.0 {
-                        last = pct;
-                        set_stage(&db2, task_id, "ASR", pct);
-                    }
-                })?;
-                if let Some(parent) = cache.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let _ = std::fs::write(&cache, serde_json::to_vec(&result).unwrap_or_default());
-                Ok(result)
-            })
-            .await?,
-        );
-    } else if cfg.asr.mode == "local" {
-        warnings.push("未下载语音识别模型，已跳过语音信号与 AI 精排，可在设置 > 自动切片中下载".into());
-    }
-    // 已登记主播声纹：整场逐句判定主播说话时长（带缓存），供候选召回、主播占比与转写标注使用
-    let voiceprint = room_voiceprint(&db, &room_id).filter(|_| speaker::model_ready(&mdir) && pass.is_some());
-    let speaker_key = voiceprint.as_deref().map(speaker::voiceprint_key).unwrap_or_else(|| "lang".into());
-    if let Some(vp) = voiceprint {
-        let p = pass.take().unwrap();
-        set_stage(&db, task_id, "SPEAKER", 60.0);
-        let ids_key = record_ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join("-");
-        let cache = clips_dir.join(".cache").join(format!("speaker_{}_{}_{}.json", speaker::voiceprint_key(&vp), ASR_CACHE_VERSION, ids_key));
-        let files: Vec<(String, f64)> = segs.iter().map(|s| (s.file_path.clone(), s.offset_start as f64)).collect();
-        let (mdir2, threads) = (mdir.clone(), cfg.asr.threads);
-        pass = Some(
-            blocking(move || {
-                let mut p = p;
-                let cached = std::fs::read(&cache).ok().and_then(|b| serde_json::from_slice::<Vec<Option<f64>>>(&b).ok());
-                match cached.filter(|c| c.len() == p.segments.len()) {
-                    Some(secs) => p.segments.iter_mut().zip(secs).for_each(|(s, v)| s.streamer_secs = v),
-                    None => {
-                        let audio: Vec<AudioFile> = files.iter().map(|(path, o)| AudioFile { path, offset_start: *o }).collect();
-                        let all: Vec<usize> = (0..p.segments.len()).collect();
-                        speaker::label_streamer(&mdir2, threads, &audio, &mut p.segments, &all, &vp)?;
-                        let secs: Vec<Option<f64>> = p.segments.iter().map(|s| s.streamer_secs).collect();
-                        let _ = std::fs::write(&cache, serde_json::to_vec(&secs).unwrap_or_default());
-                    }
-                }
-                Ok(p)
-            })
-            .await?,
-        );
-    }
+    let progress_db = Arc::clone(&db);
+    let (mut pass, speaker_key) = transcribe_session(ctx, &cfg, &segs, &record_ids, &room_id, &clips_dir, session_secs, &format!("task_id={}", task_id), &mut warnings, Arc::new(move |stage: &str, pct: f64| set_stage(&progress_db, task_id, stage, pct))).await?;
     if pass.is_none() && !has_danmaku {
         return Err("既没有弹幕也没有可用的语音识别模型，无法分析".into());
     }
@@ -473,6 +411,98 @@ async fn run_task(ctx: &Arc<ClipContext>, task_id: i64) -> Result<(usize, Vec<St
         set_stage(&db, task_id, "CUT", 85.0 + 15.0 * (idx + 1) as f64 / total.max(1) as f64);
     }
     Ok((made, warnings))
+}
+
+/// 整场语音识别（有 SRT 用 SRT，否则本地模型）与主播声纹判定，结果都按场次缓存在 clips/.cache，
+/// 自动切片与 Reaction 分析共用同一份缓存。返回转写结果与声纹缓存键（无声纹时为 "lang"）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn transcribe_session(
+    ctx: &Arc<ClipContext>,
+    cfg: &settings::AutoClipSettings,
+    segs: &[LiveRecordSegment],
+    record_ids: &[i64],
+    room_id: &str,
+    clips_dir: &Path,
+    session_secs: f64,
+    log_label: &str,
+    warnings: &mut Vec<String>,
+    progress: Arc<dyn Fn(&str, f64) + Send + Sync>,
+) -> Result<(Option<FullPass>, String), String> {
+    let mdir = model_dir(&ctx.app_data_dir, &cfg.asr);
+    let mut pass: Option<FullPass> = None;
+    let srt = {
+        let files: Vec<AudioFile> = segs.iter().map(|s| AudioFile { path: &s.file_path, offset_start: s.offset_start as f64 }).collect();
+        asr::srt_pass(&files)
+    };
+    if let Some(p) = srt {
+        // 每段录播都有 SRT：直接用作转写，写进识别缓存（评阅页读同一份）
+        let cache = clips_dir.join(".cache").join(format!("asr_{}_{}.json", ASR_CACHE_VERSION, record_ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join("-")));
+        if let Some(parent) = cache.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&cache, serde_json::to_vec(&p).unwrap_or_default());
+        append_log(&ctx.app_log_path, &format!("auto_clip_srt {} segments={}", log_label, p.segments.len()));
+        pass = Some(p);
+    } else if cfg.asr.mode == "local" && asr::models_ready(&mdir) {
+        progress("ASR", 1.0);
+        let cache = clips_dir.join(".cache").join(format!("asr_{}_{}.json", ASR_CACHE_VERSION, record_ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join("-")));
+        let files: Vec<(String, f64)> = segs.iter().map(|s| (s.file_path.clone(), s.offset_start as f64)).collect();
+        let (progress2, mdir2, threads) = (Arc::clone(&progress), mdir.clone(), cfg.asr.threads);
+        pass = Some(
+            blocking(move || {
+                if let Some(cached) = std::fs::read(&cache).ok().and_then(|b| serde_json::from_slice::<FullPass>(&b).ok()) {
+                    return Ok(cached);
+                }
+                let audio: Vec<AudioFile> = files.iter().map(|(p, o)| AudioFile { path: p, offset_start: *o }).collect();
+                let mut last = 0.0;
+                let result = asr::full_pass(&mdir2, threads, &audio, session_secs, &|| false, &mut |done| {
+                    let pct = 1.0 + 59.0 * (done / session_secs.max(1.0)).min(1.0);
+                    if pct - last >= 1.0 {
+                        last = pct;
+                        progress2("ASR", pct);
+                    }
+                })?;
+                if let Some(parent) = cache.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(&cache, serde_json::to_vec(&result).unwrap_or_default());
+                Ok(result)
+            })
+            .await?,
+        );
+    } else if cfg.asr.mode == "local" {
+        warnings.push("未下载语音识别模型，已跳过语音信号与 AI 精排，可在设置 > 自动切片中下载".into());
+    }
+    // 已登记主播声纹：整场逐句判定主播说话时长（带缓存），供候选召回、主播占比与转写标注使用
+    let voiceprint = room_voiceprint(&ctx.db, room_id).filter(|_| speaker::model_ready(&mdir) && pass.is_some());
+    let speaker_key = voiceprint.as_deref().map(speaker::voiceprint_key).unwrap_or_else(|| "lang".into());
+    if let Some(vp) = voiceprint {
+        let p = pass.take().unwrap();
+        progress("SPEAKER", 60.0);
+        let ids_key = record_ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join("-");
+        let cache = clips_dir.join(".cache").join(format!("speaker_{}_{}_{}.json", speaker::voiceprint_key(&vp), ASR_CACHE_VERSION, ids_key));
+        let files: Vec<(String, f64)> = segs.iter().map(|s| (s.file_path.clone(), s.offset_start as f64)).collect();
+        let (mdir2, threads) = (mdir.clone(), cfg.asr.threads);
+        pass = Some(
+            blocking(move || {
+                let mut p = p;
+                let cached = std::fs::read(&cache).ok().and_then(|b| serde_json::from_slice::<Vec<Option<f64>>>(&b).ok());
+                match cached.filter(|c| c.len() == p.segments.len()) {
+                    Some(secs) => p.segments.iter_mut().zip(secs).for_each(|(s, v)| s.streamer_secs = v),
+                    None => {
+                        let audio: Vec<AudioFile> = files.iter().map(|(path, o)| AudioFile { path, offset_start: *o }).collect();
+                        let all: Vec<usize> = (0..p.segments.len()).collect();
+                        speaker::label_streamer(&mdir2, threads, &audio, &mut p.segments, &all, &vp)?;
+                        let secs: Vec<Option<f64>> = p.segments.iter().map(|s| s.streamer_secs).collect();
+                        let _ = std::fs::write(&cache, serde_json::to_vec(&secs).unwrap_or_default());
+                    }
+                }
+                Ok(p)
+            })
+            .await?,
+        );
+    }
+    Ok((pass, speaker_key))
 }
 
 /// 每块转写的时长与步长：块间重叠 5 分钟，跨块的话题至少在一块里是完整的
@@ -1796,6 +1826,9 @@ fn auto_trigger(ctx: &ClipContext) -> Result<(), String> {
             }
             _ => sessions.push((room, vec![id], ready, end)),
         }
+    }
+    if let Err(err) = reaction::auto_trigger(ctx, &sessions, gap) {
+        append_log(&ctx.app_log_path, &format!("reaction_auto_scan_failed err={}", err));
     }
     let existing: HashSet<String> = ctx
         .db

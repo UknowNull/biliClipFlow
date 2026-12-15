@@ -14,6 +14,7 @@ import LoadingButton from "../../components/LoadingButton";
 import VideoFrameCoverModal from "../../components/VideoFrameCoverModal";
 
 export default function SubmissionCreateView({
+  embed,
   addSource,
   applySourceDownloadUrlBinding,
   applyUploadTitle,
@@ -667,7 +668,11 @@ export default function SubmissionCreateView({
           workflowConfig: buildWorkflowConfig(mergeGroups),
         },
       };
-      await invokeCommand("submission_create", payload);
+      const created = await invokeCommand("submission_create", payload);
+      if (embed) {
+        await embed.onDone(created?.taskId);
+        return;
+      }
       await loadTasks();
       setSubmissionView("list");
       setMessage("");

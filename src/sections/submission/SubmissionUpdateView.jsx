@@ -16,6 +16,7 @@ import { invokeCommand } from "../../lib/tauri";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 
 export default function SubmissionUpdateView({
+  embed,
   applySourceDownloadUrlBinding,
   applyUploadTitle,
   backToList,
@@ -437,6 +438,10 @@ export default function SubmissionUpdateView({
   };
 
   const closeUpdateModal = () => {
+    if (embed) {
+      embed.onCancel();
+      return;
+    }
     setSubmissionView("list");
     resetUpdateState();
     setMessage("");
@@ -717,6 +722,10 @@ export default function SubmissionUpdateView({
         },
       };
       await invokeCommand("submission_update", payload);
+      if (embed) {
+        await embed.onDone(taskId);
+        return;
+      }
       closeUpdateModal();
       await loadTasks(statusFilter, currentPage, pageSize);
     } catch (error) {

@@ -7,6 +7,7 @@ import CompetitorConfigModal from "./CompetitorConfigModal";
 import AsrCorrectionsModal from "./AsrCorrectionsModal";
 import CompetitorClipsView from "./CompetitorClipsView";
 import CompetitorCompareView from "./CompetitorCompareView";
+import ReactionReviewView from "./ReactionReviewView";
 
 const SESSION_GAP_MS = 30 * 60 * 1000;
 const ACTIVE = ["RUNNING", "QUEUED"];
@@ -132,6 +133,9 @@ export default function RecordManageView({ anchor, records, loading, error, onBa
   const [voiceBusy, setVoiceBusy] = useState(false);
   // 每个场次的竞品切片数（taskId → 数量），决定「竞品对比」按钮是否出现
   const [competitorCounts, setCompetitorCounts] = useState({});
+  // Reaction 模式：各场次的识别任务、正在评阅的场次（自动开关在订阅管理）
+  const [reactionTasks, setReactionTasks] = useState([]);
+  const [reactionSession, setReactionSession] = useState(null);
 
   const sessions = useMemo(() => groupSessions(records || []), [records]);
 
@@ -139,6 +143,11 @@ export default function RecordManageView({ anchor, records, loading, error, onBa
     invokeCommand("anchor_clip_sessions", { roomId: anchor.uid })
       .then((list) => setSummaries(list || []))
       .catch((err) => setMessage(err?.message || "读取切片任务失败"));
+
+  const loadReactionTasks = () =>
+    invokeCommand("reaction_sessions", { roomId: anchor.uid })
+      .then((list) => setReactionTasks(list || []))
+      .catch((err) => setMessage(err?.message || "读取 Reaction 任务失败"));
 
   const loadCompetitorCounts = () =>
     invokeCommand("competitor_clip_counts", { roomId: anchor.uid })
@@ -152,6 +161,7 @@ export default function RecordManageView({ anchor, records, loading, error, onBa
   useEffect(() => {
     loadSummaries();
     loadCompetitorCounts();
+    loadReactionTasks();
     invokeCommand("anchor_clip_profile_get", { roomId: anchor.uid })
       .then((value) => setProfile(value || "reaction"))
       .catch(() => {});
@@ -186,7 +196,14 @@ export default function RecordManageView({ anchor, records, loading, error, onBa
     return () => clearInterval(timer);
   }, [running, anchor.uid]);
 
-  const rows = sessions.map((s) => ({ ...s, task: findTask(summaries, s.recordIds) }));
+  const reactionRunning = reactionTasks.some((t) => ACTIVE.includes(t.status));
+  useEffect(() => {
+    if (!reactionRunning) return undefined;
+    const timer = setInterval(loadReactionTasks, 3000);
+    return () => clearInterval(timer);
+  }, [reactionRunning, anchor.uid]);
+
+  const rows = sessions.map((s) => ({ ...s, task: findTask(summaries, s.recordIds), reaction: findTask(reactionTasks, s.recordIds) }));
   const stateOf = (task) => (!task ? "none" : ACTIVE.includes(task.status) ? "running" : task.status === "FAILED" ? "failed" : "done");
   const visible = rows.filter((s) => {
     const st = stateOf(s.task);
@@ -273,6 +290,19 @@ export default function RecordManageView({ anchor, records, loading, error, onBa
       return [s.task.status === "QUEUED" ? "排队中" : `${STAGE_LABELS[s.task.stage] || "分析中"} ${Math.round(s.task.progress || 0)}%`, "bg-[#FFF3E6] text-[#9A4A0C]"];
     return ["未分析", "bg-black/5 text-[var(--muted)]"];
   };
+
+  if (reactionSession) {
+    return (
+      <ReactionReviewView
+        anchor={anchor}
+        session={reactionSession}
+        onBack={() => {
+          setReactionSession(null);
+          loadReactionTasks();
+        }}
+      />
+    );
+  }
 
   // 查看某个场次的竞品切片列表
   if (clipsSession) {
@@ -566,6 +596,21 @@ export default function RecordManageView({ anchor, records, loading, error, onBa
                           onClick={() => analyze(s)}
                         >
                           {st === "done" || st === "failed" ? "重新分析" : st === "running" ? "分析中" : "分析"}
+                        </button>
+                        <button
+                          className="h-8 whitespace-nowrap rounded-lg border border-[#9A4AD8]/30 bg-[#F5EEFF] px-2.5 text-sm font-semibold text-[#6B2FB0] transition hover:border-[#9A4AD8]/50"
+                          title={s.reaction?.status === "FAILED" ? `识别失败：${s.reaction.errorMessage || ""}` : "识别并评阅这场直播里观看动漫、电影、剧集的区间"}
+                          onClick={() => setReactionSession(s)}
+                        >
+                          {!s.reaction
+                            ? "观影识别"
+                            : ACTIVE.includes(s.reaction.status)
+                              ? `观影识别中 ${Math.round(s.reaction.progress || 0)}%`
+                              : s.reaction.status === "FAILED"
+                                ? "观影识别失败"
+                                : s.reaction.itemCount === 0
+                                  ? "无观影内容"
+                                  : "观影评阅"}
                         </button>
                         <button
                           className="h-8 whitespace-nowrap rounded-lg border border-[#1F5BD8]/30 bg-[#EEF3FF] px-2.5 text-sm font-semibold text-[#1F4FB8] transition hover:border-[#1F5BD8]/50"

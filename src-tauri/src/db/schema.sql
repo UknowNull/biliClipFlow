@@ -462,7 +462,9 @@ CREATE TABLE IF NOT EXISTS live_room_settings (
   voiceprint TEXT,
   auto_clip INTEGER,
   auto_clip_since TEXT,
-  asr_corrections TEXT
+  asr_corrections TEXT,
+  auto_reaction INTEGER,
+  auto_reaction_since TEXT
 );
 
 CREATE TABLE IF NOT EXISTS live_record_task (
@@ -719,3 +721,40 @@ INSERT OR IGNORE INTO workflow_configurations (
   datetime('now'),
   datetime('now')
 );
+
+-- Reaction 模式：识别主播观看动漫、电影、剧集等内容的区间，评阅后直接投稿
+CREATE TABLE IF NOT EXISTS reaction_task (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  room_id       TEXT NOT NULL,
+  record_ids    TEXT NOT NULL,
+  session_key   TEXT,
+  trigger_type  TEXT NOT NULL DEFAULT 'MANUAL',
+  status        TEXT NOT NULL,
+  stage         TEXT,
+  progress      REAL DEFAULT 0,
+  error_message TEXT,
+  create_time   TEXT NOT NULL,
+  update_time   TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_reaction_task_room_id ON reaction_task (room_id);
+
+-- 识别出的观看区间，start/end 为场次时间轴秒数；status：PENDING 待评阅 / DROP 不要 / SUBMITTED 已投稿
+CREATE TABLE IF NOT EXISTS reaction_item (
+  id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id            INTEGER NOT NULL,
+  room_id            TEXT NOT NULL,
+  start_offset       REAL NOT NULL,
+  end_offset         REAL NOT NULL,
+  category           TEXT,
+  work_title         TEXT,
+  season             TEXT,
+  episode            TEXT,
+  reason             TEXT,
+  status             TEXT NOT NULL DEFAULT 'PENDING',
+  submission_task_id TEXT,
+  create_time        TEXT NOT NULL,
+  update_time        TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_reaction_item_task_id ON reaction_item (task_id);

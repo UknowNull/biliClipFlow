@@ -13,6 +13,7 @@ pub mod download;
 pub mod file_scanner;
 pub mod live;
 pub mod process;
+pub mod reaction;
 pub mod settings;
 pub mod submission;
 pub mod toolbox;

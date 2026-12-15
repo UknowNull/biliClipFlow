@@ -534,6 +534,16 @@ export default function AnchorSection({ onFullPageChange }) {
     }
   };
 
+  const handleAutoReactionToggle = async (anchor) => {
+    setMessage("");
+    try {
+      await invokeCommand("reaction_auto_set", { roomId: anchor.uid, enabled: !anchor.autoReaction });
+      await loadAnchors();
+    } catch (error) {
+      setMessage(error.message);
+    }
+  };
+
   const handleSyncToggle = async (anchor) => {
     setMessage("");
     if (!anchor.baiduSyncEnabled && !anchor.baiduSyncPath) {
@@ -1664,6 +1674,7 @@ export default function AnchorSection({ onFullPageChange }) {
                   {[
                     ["自动录制", anchor.autoRecord, () => handleAutoRecordToggle(anchor)],
                     ["自动切片", anchor.autoClip, () => handleAutoClipToggle(anchor)],
+                    ["自动Reaction", anchor.autoReaction, () => handleAutoReactionToggle(anchor)],
                     ["同步上传", anchor.baiduSyncEnabled, () => handleSyncToggle(anchor)],
                   ].map(([label, on, toggle]) => (
                     <div key={label} className="flex items-center justify-between gap-2">
