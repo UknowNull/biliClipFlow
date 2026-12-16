@@ -10,6 +10,7 @@ import {
   resolveSourceRemoteInput,
 } from "./helpers";
 import { formatDateTime } from "../../lib/format";
+import VideoFrameCoverModal from "../../components/VideoFrameCoverModal";
 
 export default function SubmissionDetailView({
   addSource,
@@ -47,6 +48,7 @@ export default function SubmissionDetailView({
   handleChooseSourceRemotePart,
   handleClearCover,
   handleCollectionTreeChange,
+  handleConfirmCoverCrop,
   handlePartitionChange,
   handleSelectCoverFile,
   handleTagKeyDown,
@@ -126,11 +128,70 @@ export default function SubmissionDetailView({
 }) {
   const [clearingMergedRemoteId, setClearingMergedRemoteId] = useState(0);
 
+  const [checkingFrameCoverVideos, setCheckingFrameCoverVideos] = useState(false);
+  const [frameCoverVideos, setFrameCoverVideos] = useState([]);
+
   const [retryingSegmentIds, setRetryingSegmentIds] = useState(() => new Set());
 
   const [sourceReorderSubmitting, setSourceReorderSubmitting] = useState(false);
 
   const [mergedReorderSubmitting, setMergedReorderSubmitting] = useState(false);
+
+  const openFrameCover = async (event) => {
+    const button = event.currentTarget;
+    const candidates = [
+      ...sourceVideos.map((source) => ({
+        path: source.sourceFilePath,
+        sourceTag: "源视频",
+        label: source.remotePartTitle,
+        range: {
+          startSec: parseHmsToSeconds(source.startTime),
+          endSec: parseHmsToSeconds(source.endTime) || null,
+        },
+      })),
+      ...detailMergedVideos.map((item) => ({
+        path: item.videoPath,
+        sourceTag: "合并视频",
+        label: item.fileName,
+      })),
+      ...editSegments.map((item) => ({
+        path: item.segmentFilePath,
+        sourceTag: "分段",
+        label: item.partName,
+      })),
+    ];
+    setCheckingFrameCoverVideos(true);
+    setMessage("");
+    try {
+      // 同目录的分段只查一次，不为每个文件启动 FFmpeg。
+      const filesByDir = new Map();
+      const seenPaths = new Set();
+      const videos = [];
+      for (const { path, label, sourceTag, range } of candidates) {
+        const filePath = String(path || "").trim();
+        if (!isVideoFilePath(filePath) || !/^(?:[a-z]:)?[\\/]/i.test(filePath)) continue;
+        // 同一源文件可有多个裁剪区间，仅对合并视频和分段按路径去重。
+        if (!range && seenPaths.has(filePath)) continue;
+        const name = filePath.split(/[\\/]/).pop();
+        const dir = filePath.slice(0, -name.length);
+        if (!filesByDir.has(dir)) {
+          const entries = await invokeCommand("scan_path", { path: dir }).catch(() => []);
+          if (!button.isConnected) return;
+          const files = entries.filter((item) => !item.is_directory && item.size > 0);
+          filesByDir.set(dir, new Set(files.map((item) => item.name)));
+        }
+        if (!filesByDir.get(dir).has(name)) continue;
+        seenPaths.add(filePath);
+        videos.push({ id: String(videos.length + 1), sourceTag, label: label || name, filePath, ...range });
+      }
+      if (!videos.length) {
+        setMessage("未找到可抽帧的本地视频，请检查文件路径或选择本地图片。");
+      }
+      setFrameCoverVideos(videos);
+    } finally {
+      setCheckingFrameCoverVideos(false);
+    }
+  };
 
   const toggleSegmentBindingSelection = (segmentId, checked) => {
     const normalized = String(segmentId || "").trim();
@@ -1103,7 +1164,7 @@ export default function SubmissionDetailView({
                       />
                     </div>
                     <div className="space-y-2">
-                      <div className="text-xs text-[var(--muted)]">视频封面（本地裁剪上传）</div>
+                      <div className="text-xs text-[var(--muted)]">视频封面</div>
                       <div className="flex flex-wrap items-center gap-3">
                         <div className="h-[120px] w-[192px] overflow-hidden rounded-lg border border-black/10 bg-black/5">
                           {coverPreviewSrc ? (
@@ -1121,25 +1182,45 @@ export default function SubmissionDetailView({
                         <div className="flex flex-wrap gap-2">
                           <button
                             type="button"
+                            className="rounded-full bg-[#1F5BD8] px-3 py-1 text-xs font-semibold text-white hover:bg-[#1F4FB8] disabled:opacity-60"
+                            onClick={openFrameCover}
+                            disabled={checkingFrameCoverVideos || coverUploading || submittingEdit}
+                          >
+                            {checkingFrameCoverVideos ? "检查本地视频中…" : "从视频抽帧制作"}
+                          </button>
+                          <button
+                            type="button"
                             className="rounded-full border border-black/10 bg-white px-3 py-1 text-xs font-semibold text-[var(--ink)]"
                             onClick={handleSelectCoverFile}
+                            disabled={checkingFrameCoverVideos}
                           >
-                            选择封面
+                            本地图片裁剪
                           </button>
                           <button
                             type="button"
                             className="rounded-full border border-black/10 bg-white px-3 py-1 text-xs font-semibold text-[var(--ink)] disabled:opacity-60"
                             onClick={handleClearCover}
-                            disabled={!coverPreviewSrc}
+                            disabled={!coverPreviewSrc || checkingFrameCoverVideos}
                           >
                             清空封面
                           </button>
                         </div>
                       </div>
                       <div className="text-xs text-[var(--muted)]">
-                        裁剪比例固定 16:10，建议最小尺寸 960x600
+                        本地图片裁剪比例固定 16:10，建议最小尺寸 960x600
                       </div>
                     </div>
+                    <VideoFrameCoverModal
+                      open={frameCoverVideos.length > 0}
+                      videos={frameCoverVideos}
+                      defaultText={taskForm.title}
+                      uploading={coverUploading}
+                      onClose={() => setFrameCoverVideos([])}
+                      onConfirm={async (payload) => {
+                        await handleConfirmCoverCrop(payload);
+                        setFrameCoverVideos([]);
+                      }}
+                    />
                     <div className="grid gap-3 lg:grid-cols-2">
                       <div className="space-y-1">
                         <div className="text-xs text-[var(--muted)]">B站分区</div>
@@ -2138,7 +2219,7 @@ export default function SubmissionDetailView({
               <button
                 className="rounded-full bg-[var(--accent)] px-4 py-2 text-sm font-semibold text-white shadow-sm transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-60"
                 onClick={handleEditSubmit}
-                disabled={submittingEdit || coverUploading}
+                disabled={submittingEdit || coverUploading || checkingFrameCoverVideos}
               >
                 {submittingEdit
                   ? "提交中"

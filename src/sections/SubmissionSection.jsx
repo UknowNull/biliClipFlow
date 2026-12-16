@@ -4019,6 +4019,7 @@ export default function SubmissionSection({
         handleChooseSourceRemotePart={handleChooseSourceRemotePart}
         handleClearCover={handleClearCover}
         handleCollectionTreeChange={handleCollectionTreeChange}
+        handleConfirmCoverCrop={handleConfirmCoverCrop}
         handlePartitionChange={handlePartitionChange}
         handleSelectCoverFile={handleSelectCoverFile}
         handleTagKeyDown={handleTagKeyDown}
