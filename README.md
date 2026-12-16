@@ -131,7 +131,7 @@ BIN_DOWNLOAD=1 pnpm exec tauri build --bundles nsis,msi
 
 ## 运行数据位置（macOS）
 
-- 数据目录：`~/Library/Application Support/com.tbw.biliclipflow/`
+- 数据目录：`~/Library/Application Support/<app-identifier>/`（对应 `tauri.conf.json` 中配置的 `identifier`）
 - 数据库：`bili-clip-flow.sqlite3`
   - 数据库使用 WAL 模式，备份时需同时拷贝同目录下的 `-wal` 与 `-shm` 文件，或先退出应用再拷贝
 - 日志：`app_debug.log` / `auth_debug.log` / `panic_debug.log`
