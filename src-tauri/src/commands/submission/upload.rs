@@ -750,6 +750,13 @@ pub(super) async fn hydrate_task_cover_for_display(
     }
     task.cover_local_path = runtime_cover_local_path;
 
+    let normalized_cover43_url = normalize_optional_text(task.cover43_url.clone());
+    if normalized_cover43_url.is_some() {
+        task.cover43_url = normalized_cover43_url;
+    } else {
+        task.cover43_url = None;
+    }
+
     let normalized_cover_url = normalize_optional_text(task.cover_url.clone());
     if normalized_cover_url.is_some() {
         task.cover_url = normalized_cover_url;

@@ -1,8 +1,27 @@
 import { useState } from "react";
 
-const COVER_ASPECT_RATIO = 16 / 10;
-const COVER_MIN_WIDTH = 960;
-const COVER_MIN_HEIGHT = 600;
+export const SUBMISSION_COVER_RATIOS = {
+  "16:9": {
+    key: "16:9",
+    label: "16:9",
+    aspectRatio: 16 / 9,
+    minWidth: 960,
+    minHeight: 540,
+    urlField: "coverUrl",
+    dataUrlField: "coverDataUrl",
+  },
+  "4:3": {
+    key: "4:3",
+    label: "4:3",
+    aspectRatio: 4 / 3,
+    minWidth: 960,
+    minHeight: 720,
+    urlField: "cover43Url",
+    dataUrlField: "cover43DataUrl",
+  },
+};
+
+const DEFAULT_COVER_RATIO = "16:9";
 
 function normalizeCoverUrl(value) {
   const raw = String(value || "").trim();
@@ -28,11 +47,19 @@ export default function useSubmissionCover({
   setTaskForm,
   setMessage,
 }) {
+  const [coverRatio, setCoverRatio] = useState(DEFAULT_COVER_RATIO);
+  const [coverPreviewUrls, setCoverPreviewUrls] = useState({
+    "16:9": "",
+    "4:3": "",
+  });
   const [coverCropOpen, setCoverCropOpen] = useState(false);
   const [coverCropSourceUrl, setCoverCropSourceUrl] = useState("");
   const [coverCropSourcePath, setCoverCropSourcePath] = useState("");
+  const [coverCropTargetRatio, setCoverCropTargetRatio] = useState(DEFAULT_COVER_RATIO);
   const [coverUploading, setCoverUploading] = useState(false);
-  const [coverPreviewUrl, setCoverPreviewUrl] = useState("");
+
+  const ratioConfig = SUBMISSION_COVER_RATIOS[coverRatio] || SUBMISSION_COVER_RATIOS[DEFAULT_COVER_RATIO];
+  const coverPreviewUrl = coverPreviewUrls[coverRatio] || "";
 
   const loadLocalCoverPreview = async (filePath) => {
     const dataUrl = await invokeCommand("submission_cover_local_preview", {
@@ -44,11 +71,13 @@ export default function useSubmissionCover({
   };
 
   const resetCoverState = () => {
+    setCoverRatio(DEFAULT_COVER_RATIO);
+    setCoverPreviewUrls({ "16:9": "", "4:3": "" });
     setCoverCropOpen(false);
     setCoverCropSourceUrl("");
     setCoverCropSourcePath("");
+    setCoverCropTargetRatio(DEFAULT_COVER_RATIO);
     setCoverUploading(false);
-    setCoverPreviewUrl("");
   };
 
   const handleSelectCoverFile = async () => {
@@ -88,6 +117,7 @@ export default function useSubmissionCover({
         setMessage("封面预览地址生成失败，请重新选择");
         return;
       }
+      setCoverCropTargetRatio(coverRatio);
       setCoverCropSourcePath(selectedPath);
       setCoverCropSourceUrl(previewSource);
       setCoverCropOpen(true);
@@ -126,10 +156,17 @@ export default function useSubmissionCover({
     }
   };
 
-  const handleConfirmCoverCrop = async ({ dataUrl, width, height }) => {
+  const handleConfirmCoverCrop = async ({ dataUrl, width, height, ratio }) => {
     if (coverUploading) {
       return;
     }
+    const targetRatio = SUBMISSION_COVER_RATIOS[ratio]
+      ? ratio
+      : coverCropOpen
+        ? coverCropTargetRatio
+        : coverRatio;
+    const config =
+      SUBMISSION_COVER_RATIOS[targetRatio] || SUBMISSION_COVER_RATIOS[DEFAULT_COVER_RATIO];
     setCoverUploading(true);
     setMessage("");
     try {
@@ -141,15 +178,18 @@ export default function useSubmissionCover({
       const normalizedCoverUrl = normalizeCoverUrl(coverUrl);
       setTaskForm((prev) => ({
         ...prev,
-        coverUrl: normalizedCoverUrl,
-        coverDataUrl: dataUrl,
+        [config.urlField]: normalizedCoverUrl,
+        [config.dataUrlField]: dataUrl,
       }));
       // Use the local cropped image for instant preview in UI.
-      setCoverPreviewUrl(normalizeCoverUrl(dataUrl));
+      setCoverPreviewUrls((prev) => ({
+        ...prev,
+        [config.key]: normalizeCoverUrl(dataUrl),
+      }));
       setCoverCropOpen(false);
       setCoverCropSourceUrl("");
       setCoverCropSourcePath("");
-      setMessage(`封面上传成功（${width}x${height}）`);
+      setMessage(`封面上传成功（${config.label} · ${width}x${height}）`);
     } catch (error) {
       setMessage(error?.message || "封面上传失败");
     } finally {
@@ -158,24 +198,33 @@ export default function useSubmissionCover({
   };
 
   const handleClearCover = () => {
+    const config = ratioConfig;
     setTaskForm((prev) => ({
       ...prev,
-      coverUrl: "",
-      coverLocalPath: "",
-      coverDataUrl: "",
+      [config.urlField]: "",
+      [config.dataUrlField]: "",
+      ...(config.key === "16:9" ? { coverLocalPath: "" } : {}),
     }));
-    setCoverPreviewUrl("");
-    setMessage("已清空封面");
+    setCoverPreviewUrls((prev) => ({ ...prev, [config.key]: "" }));
+    setMessage(
+      config.key === "4:3"
+        ? "已清空 4:3 封面（投稿时将默认使用 16:9 封面）"
+        : "已清空 16:9 封面",
+    );
   };
 
   return {
-    coverAspectRatio: COVER_ASPECT_RATIO,
-    coverMinWidth: COVER_MIN_WIDTH,
-    coverMinHeight: COVER_MIN_HEIGHT,
+    coverRatio,
+    setCoverRatio,
+    coverRatioConfig: ratioConfig,
+    coverAspectRatio: ratioConfig.aspectRatio,
+    coverMinWidth: ratioConfig.minWidth,
+    coverMinHeight: ratioConfig.minHeight,
     coverCropOpen,
     coverCropSourceUrl,
     coverUploading,
     coverPreviewUrl,
+    coverPreviewUrls,
     resetCoverState,
     handleSelectCoverFile,
     handleCloseCoverCrop,

@@ -124,6 +124,10 @@ impl Db {
             [],
         );
         let _ = conn.execute(
+            "ALTER TABLE submission_task ADD COLUMN cover43_url TEXT",
+            [],
+        );
+        let _ = conn.execute(
             "ALTER TABLE submission_task ADD COLUMN import_mode TEXT DEFAULT 'NON_SEGMENTED'",
             [],
         );

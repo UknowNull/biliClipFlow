@@ -838,6 +838,7 @@ pub(super) fn map_submission_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<S
         title: row.get(4)?,
         description: row.get(5)?,
         cover_url: row.get(6)?,
+        cover43_url: row.get(36)?,
         cover_local_path: row.get(7)?,
         partition_id: row.get(8)?,
         tags: row.get(9)?,
@@ -1604,12 +1605,18 @@ pub(super) fn build_add_payload(task: &SubmissionTaskRecord, parts: &[UploadedVi
     let tags = task.tags.clone().unwrap_or_default();
     let desc = task.description.clone().unwrap_or_default();
     let cover = task.cover_url.clone().unwrap_or_default();
+    let cover43 = task
+        .cover43_url
+        .clone()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| cover.clone());
     let videos = build_submission_videos(parts);
 
     let mut payload = serde_json::json!({
       "videos": videos,
       "cover": cover,
-      "cover43": "",
+      "cover43": cover43,
       "title": task.title,
       "copyright": copyright,
       "tid": task.partition_id,

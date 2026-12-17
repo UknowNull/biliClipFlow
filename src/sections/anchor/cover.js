@@ -126,14 +126,24 @@ export function layoutBlocks(texts, personBox, prev = []) {
 }
 
 /** 在画布上按参数画出封面（图片已加载） */
-export function drawCover(ctx, width, height, img, spec) {
+export function drawCover(ctx, width, height, img, spec, fitMode = "cover") {
   ctx.clearRect(0, 0, width, height);
   if (img) {
-    // 按画面比例铺满，多出的部分居中裁掉
-    const scale = Math.max(width / img.width, height / img.height);
-    const w = img.width * scale;
-    const h = img.height * scale;
-    ctx.drawImage(img, (width - w) / 2, (height - h) / 2, w, h);
+    if (fitMode === "contain") {
+      // 完整保留画面内容，按比例缩放后居中，剩余区域填充黑边
+      ctx.fillStyle = "#000";
+      ctx.fillRect(0, 0, width, height);
+      const scale = Math.min(width / img.width, height / img.height);
+      const w = img.width * scale;
+      const h = img.height * scale;
+      ctx.drawImage(img, (width - w) / 2, (height - h) / 2, w, h);
+    } else {
+      // 按画面比例铺满，多出的部分居中裁掉
+      const scale = Math.max(width / img.width, height / img.height);
+      const w = img.width * scale;
+      const h = img.height * scale;
+      ctx.drawImage(img, (width - w) / 2, (height - h) / 2, w, h);
+    }
   }
   const k = height / 1080;
   const family = fontOf(spec);

@@ -10,6 +10,11 @@ import {
 import { validateSourceVideos } from "../../lib/submissionEditDiff";
 import { invokeCommand } from "../../lib/tauri";
 import { showErrorDialog } from "../../lib/dialog";
+import {
+  hasAuthorMetaValue,
+  loadSubmissionAuthorMeta,
+  mergeAuthorMetaDescription,
+} from "../../lib/submissionAuthorMeta";
 import LoadingButton from "../../components/LoadingButton";
 import VideoFrameCoverModal from "../../components/VideoFrameCoverModal";
 
@@ -26,6 +31,10 @@ export default function SubmissionCreateView({
   collectionTreeSections,
   collectionTreeValue,
   collections,
+  coverRatio = "16:9",
+  setCoverRatio,
+  coverPreviews = {},
+  coverAspectRatio = 16 / 9,
   coverPreviewSrc,
   coverUploading,
   secondaryCoverOpen,
@@ -98,6 +107,7 @@ export default function SubmissionCreateView({
   workflowConfig,
 }) {
   const [createSubmitting, setCreateSubmitting] = useState(false);
+  const [authorMetaFilling, setAuthorMetaFilling] = useState(false);
 
   // 可用于随机抽帧的已选视频列表（优先本地视频，也支持已绑定 BV + cid 的视频）
   const frameCoverVideos = (sourceVideos || [])
@@ -137,6 +147,50 @@ export default function SubmissionCreateView({
     setMessage("");
     onOpenSecondaryCover?.("");
   };
+
+  const handleFillAuthorMeta = async () => {
+    if (authorMetaFilling) return;
+    const sources = (sourceVideos || []).map((source) => ({
+      bvid: source.remoteBvid,
+      aid: source.remoteAid,
+      filePath: source.sourceFilePath || source.remotePath,
+      sourceType: source.sourceType,
+    }));
+    if (!sources.some((source) => source.bvid || source.aid || source.filePath)) {
+      setMessage("请先选择本地录播或B站视频投稿文件后再填充主播信息");
+      return;
+    }
+    setAuthorMetaFilling(true);
+    setMessage("");
+    try {
+      const meta = await loadSubmissionAuthorMeta(sources);
+      setTaskForm((prev) => ({
+        ...prev,
+        description: mergeAuthorMetaDescription(prev.description, meta),
+      }));
+      setMessage(
+        hasAuthorMetaValue(meta)
+          ? "已从投稿文件填充主播与直播信息，未获取到的字段已留空，可手动补充"
+          : "未从投稿文件获取到主播/直播信息，已生成空白字段，请手动填写",
+      );
+    } catch (error) {
+      setMessage(error?.message || "填充主播信息失败");
+    } finally {
+      setAuthorMetaFilling(false);
+    }
+  };
+
+  const activeCoverRatio = coverRatio === "4:3" ? "4:3" : "16:9";
+  const cover169PreviewSrc = coverPreviews?.["16:9"] || coverPreviewSrc || "";
+  const cover43PreviewSrc = coverPreviews?.["4:3"] || "";
+  const activeCoverPreviewSrc =
+    coverPreviews?.[activeCoverRatio] ||
+    (activeCoverRatio === "4:3" ? cover169PreviewSrc : "") ||
+    "";
+  const activeCoverHasOwnImage =
+    activeCoverRatio === "16:9"
+      ? Boolean(cover169PreviewSrc)
+      : Boolean(cover43PreviewSrc);
 
   const isReadOnly = isDetailView;
 
@@ -648,6 +702,7 @@ export default function SubmissionCreateView({
               description: taskForm.description || null,
             coverUrl: taskForm.coverUrl || null,
             coverDataUrl: taskForm.coverDataUrl || null,
+            cover43Url: taskForm.cover43Url || null,
             partitionId: Number(taskForm.partitionId),
             collectionId: selectedCollectionId,
             collectionSectionId: selectedCollectionSectionId,
@@ -751,74 +806,141 @@ export default function SubmissionCreateView({
                 />
               </div>
               <div className="space-y-1">
-                <div className="text-xs text-[var(--muted)]">视频描述（可选）</div>
+                <div className="flex items-center justify-between gap-2 text-xs text-[var(--muted)]">
+                  <span>视频描述（可选）</span>
+                  {!isReadOnly ? (
+                    <button
+                      type="button"
+                      className="rounded-full border border-black/10 bg-white px-2 py-1 text-[10px] font-semibold text-[var(--ink)] disabled:opacity-60"
+                      onClick={handleFillAuthorMeta}
+                      disabled={authorMetaFilling}
+                    >
+                      {authorMetaFilling ? "获取中…" : "填充主播/直播信息"}
+                    </button>
+                  ) : null}
+                </div>
                 <textarea
                   value={taskForm.description}
                   onChange={(event) =>
                     setTaskForm((prev) => ({ ...prev, description: event.target.value }))
                   }
                   placeholder="视频描述"
-                  rows={2}
+                  rows={4}
                   readOnly={isReadOnly}
                   className="w-full rounded-xl border border-black/10 bg-white/80 px-3 py-2 text-sm text-[var(--ink)] focus:border-[var(--accent)] focus:outline-none"
 	                />
 	              </div>
 	              <div className="space-y-2">
-	                <div className="text-xs text-[var(--muted)]">视频封面（本地裁剪上传）</div>
-	                <div className="flex flex-wrap items-center gap-3">
-	                  <div className="h-[120px] w-[192px] overflow-hidden rounded-lg border border-black/10 bg-black/5">
-	                    {coverPreviewSrc ? (
-	                      <img
-	                        src={coverPreviewSrc}
-	                        alt="封面预览"
-	                        className="h-full w-full object-cover"
-	                      />
-	                    ) : (
-	                      <div className="flex h-full items-center justify-center text-xs text-[var(--muted)]">
-	                        暂无封面
-	                      </div>
-	                    )}
-	                  </div>
-	                  <div className="flex flex-wrap gap-2">
-	                    {!isReadOnly ? (
+	                <div className="text-xs text-[var(--muted)]">
+	                  视频封面（B站 16:9 / 4:3 双比例，默认 16:9；未设置 4:3 时自动沿用 16:9）
+	                </div>
+	                <div className="flex flex-wrap items-start gap-3">
+	                  {[
+	                    { key: "16:9", label: "16:9 主封面", widthClass: "w-[192px]", badge: "16:9" },
+	                    { key: "4:3", label: "4:3 封面", widthClass: "w-[160px]", badge: "4:3" },
+	                  ].map((slot) => {
+	                    const selected = activeCoverRatio === slot.key;
+	                    const ownPreview =
+	                      slot.key === "16:9" ? cover169PreviewSrc : cover43PreviewSrc;
+	                    const fallbackPreview =
+	                      slot.key === "4:3" && !ownPreview ? cover169PreviewSrc : "";
+	                    const previewSrc = ownPreview || fallbackPreview;
+	                    return (
 	                      <button
+	                        key={slot.key}
 	                        type="button"
-	                        className="rounded-full bg-[#1F5BD8] px-3 py-1 text-xs font-semibold text-white hover:bg-[#1F4FB8]"
-	                        onClick={handleOpenFrameCover}
+	                        className={`overflow-hidden rounded-xl border bg-black/5 p-2 text-left transition ${
+	                          selected
+	                            ? "border-[#1F5BD8] ring-2 ring-[#1F5BD8]/20"
+	                            : "border-black/10 hover:border-black/20"
+	                        }`}
+	                        onClick={() => setCoverRatio?.(slot.key)}
 	                      >
-	                        从视频抽帧制作
-	                      </button>
-	                    ) : null}
+	                        <div
+	                          className={`${slot.widthClass} h-[120px] overflow-hidden rounded-lg border border-black/10 bg-black/5`}
+	                        >
+	                          {previewSrc ? (
+	                            <div className="relative h-full w-full">
+	                              <img
+	                                src={previewSrc}
+	                                alt={`${slot.badge} 封面预览`}
+	                                className={`h-full w-full object-cover ${
+	                                  fallbackPreview ? "opacity-45" : ""
+	                                }`}
+	                              />
+	                              {fallbackPreview ? (
+	                                <span className="absolute inset-x-0 bottom-0 bg-black/55 px-1 py-0.5 text-center text-[10px] text-white">
+	                                  未设置，沿用 16:9
+	                                </span>
+	                              ) : null}
+	                            </div>
+	                          ) : (
+	                            <div className="flex h-full items-center justify-center text-xs text-[var(--muted)]">
+	                              暂无封面
+	                            </div>
+	                          )}
+	                        </div>
+	                        <div className="mt-1 flex items-center justify-between gap-2 text-[11px]">
+	                          <span
+	                            className={
+	                              selected
+	                                ? "font-semibold text-[#1F4FB8]"
+	                                : "text-[var(--muted)]"
+                            }
+                          >
+                            {slot.label}
+                          </span>
+                          {selected ? (
+                            <span className="text-[10px] font-semibold text-[#1F4FB8]">
+                              当前编辑
+                            </span>
+                          ) : null}
+                        </div>
+                      </button>
+                    );
+                  })}
+	                </div>
+	                <div className="flex flex-wrap gap-2">
+	                  {!isReadOnly ? (
 	                    <button
 	                      type="button"
-	                      className="rounded-full border border-black/10 bg-white px-3 py-1 text-xs font-semibold text-[var(--ink)]"
-	                      onClick={handleSelectCoverFile}
+	                      className="rounded-full bg-[#1F5BD8] px-3 py-1 text-xs font-semibold text-white hover:bg-[#1F4FB8]"
+	                      onClick={handleOpenFrameCover}
 	                    >
-	                      本地图片裁剪
+	                      从视频抽帧制作（{activeCoverRatio}）
 	                    </button>
-	                    {!isReadOnly && coverPreviewSrc ? (
-	                      <button
-	                        type="button"
-	                        className="rounded-full border border-[#1F5BD8] bg-[#EEF3FF] px-3 py-1 text-xs font-semibold text-[#1F4FB8]"
-	                        onClick={() => onOpenSecondaryCover?.(coverPreviewSrc)}
-	                      >
-	                        当前封面二次创作
-	                      </button>
-	                    ) : null}
+	                  ) : null}
+	                  <button
+	                    type="button"
+	                    className="rounded-full border border-black/10 bg-white px-3 py-1 text-xs font-semibold text-[var(--ink)]"
+	                    onClick={handleSelectCoverFile}
+	                  >
+	                    本地图片裁剪（{activeCoverRatio}）
+	                  </button>
+	                  {!isReadOnly && activeCoverPreviewSrc ? (
 	                    <button
 	                      type="button"
-	                      className="rounded-full border border-black/10 bg-white px-3 py-1 text-xs font-semibold text-[var(--ink)] disabled:opacity-60"
-	                      onClick={handleClearCover}
-	                      disabled={!coverPreviewSrc}
+	                      className="rounded-full border border-[#1F5BD8] bg-[#EEF3FF] px-3 py-1 text-xs font-semibold text-[#1F4FB8]"
+	                      onClick={() => onOpenSecondaryCover?.(activeCoverPreviewSrc)}
 	                    >
-	                      清空封面
+	                      当前封面二次创作
 	                    </button>
-	                  </div>
+	                  ) : null}
+	                  <button
+	                    type="button"
+	                    className="rounded-full border border-black/10 bg-white px-3 py-1 text-xs font-semibold text-[var(--ink)] disabled:opacity-60"
+	                    onClick={handleClearCover}
+	                    disabled={!activeCoverHasOwnImage}
+	                  >
+	                    清空当前比例封面
+	                  </button>
 	                </div>
 	                <div className="text-xs text-[var(--muted)]">
-	                  {frameCoverVideos.length > 0
-	                    ? `已选 ${frameCoverVideos.length} 个投稿视频，可切换源视频抽帧加字；本地图片裁剪也支持加字二次创作`
-	                    : "请先在下方选择投稿视频后抽帧制作封面，或选择本地图片裁剪后进行二次创作"}
+	                  {activeCoverRatio === "4:3" && !cover43PreviewSrc
+	                    ? "当前编辑 4:3 封面；未设置时投稿将自动沿用 16:9 封面。"
+	                    : frameCoverVideos.length > 0
+	                      ? `当前编辑 ${activeCoverRatio} 封面；已选 ${frameCoverVideos.length} 个投稿视频，可切换源视频抽帧加字；本地图片裁剪也支持加字二次创作`
+	                      : `当前编辑 ${activeCoverRatio} 封面；请先在下方选择投稿视频后抽帧制作封面，或选择本地图片裁剪后进行二次创作`}
 	                </div>
 	              </div>
 	              <VideoFrameCoverModal
@@ -826,10 +948,14 @@ export default function SubmissionCreateView({
 	                videos={frameCoverVideos}
 	                initialImageUrl={secondaryCoverImageUrl}
 	                defaultText={taskForm.title}
+	                aspectRatio={activeCoverRatio === "4:3" ? 4 / 3 : 16 / 9}
 	                uploading={Boolean(coverUploading)}
 	                onClose={() => onCloseSecondaryCover?.()}
 	                onConfirm={async (payload) => {
-	                  await handleConfirmCoverCrop?.(payload);
+	                  await handleConfirmCoverCrop?.({
+	                    ...payload,
+	                    ratio: activeCoverRatio,
+	                  });
 	                  onCloseSecondaryCover?.();
 	                }}
 	              />

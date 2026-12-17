@@ -6,6 +6,11 @@ import { showErrorDialog } from "../lib/dialog";
 import { invokeCommand } from "../lib/tauri";
 import useAppDataChanged from "../lib/useAppDataChanged";
 import { formatDateTime, formatDuration, formatNumber, parseVideoInput } from "../lib/format";
+import {
+  hasAuthorMetaValue,
+  loadSubmissionAuthorMeta,
+  mergeAuthorMetaDescription,
+} from "../lib/submissionAuthorMeta";
 import BaiduSyncPathPicker from "../components/BaiduSyncPathPicker";
 import BaiduRemoteFilePicker from "../components/BaiduRemoteFilePicker";
 import CoverCropModal from "../components/CoverCropModal";
@@ -336,6 +341,7 @@ export default function DownloadSection({
   const [sourceVideos, setSourceVideos] = useState([]);
   const [frameCoverOpen, setFrameCoverOpen] = useState(false);
   const [frameCoverInitialImage, setFrameCoverInitialImage] = useState("");
+  const [authorMetaFilling, setAuthorMetaFilling] = useState(false);
 
   const [integrationEnabled, setIntegrationEnabled] = useState(false);
   const [segmentationEnabled, setSegmentationEnabled] = useState(true);
@@ -348,6 +354,8 @@ export default function DownloadSection({
     coverUrl: "",
     coverLocalPath: "",
     coverDataUrl: "",
+    cover43Url: "",
+    cover43DataUrl: "",
     partitionId: "",
     videoType: "ORIGINAL",
     collectionId: "",
@@ -465,13 +473,15 @@ export default function DownloadSection({
   const normalizedActiveBilibiliUid = String(activeBilibiliUid || "").trim();
 
   const {
+    coverRatio,
+    setCoverRatio,
     coverAspectRatio,
     coverMinWidth,
     coverMinHeight,
     coverCropOpen,
     coverCropSourceUrl,
     coverUploading,
-    coverPreviewUrl,
+    coverPreviewUrls,
     handleSelectCoverFile,
     handleCloseCoverCrop,
     handleCoverCropImageError,
@@ -485,8 +495,23 @@ export default function DownloadSection({
     setMessage,
   });
 
-  const downloadCoverPreviewSrc =
-    coverPreviewUrl || submissionConfig.coverDataUrl || submissionConfig.coverUrl || "";
+  const downloadCoverPreviews = {
+    "16:9":
+      coverPreviewUrls["16:9"] ||
+      submissionConfig.coverDataUrl ||
+      submissionConfig.coverUrl ||
+      "",
+    "4:3":
+      coverPreviewUrls["4:3"] ||
+      submissionConfig.cover43DataUrl ||
+      submissionConfig.cover43Url ||
+      "",
+  };
+  const activeDownloadCoverPreview =
+    downloadCoverPreviews[coverRatio] ||
+    (coverRatio === "4:3" ? downloadCoverPreviews["16:9"] : "") ||
+    "";
+
 
   // 可用于随机抽帧的已选投稿视频（支持已选的本地视频和 B 站视频分P）
   const downloadFrameCoverVideos = useMemo(() => {
@@ -1716,6 +1741,51 @@ export default function DownloadSection({
     setQuickFillOpen(false);
   };
 
+  const handleFillDownloadAuthorMeta = async () => {
+    if (authorMetaFilling) return;
+    const sources = [];
+    selectedVideoItems.forEach((item) => {
+      const sourceType = item.sourceType || "BILIBILI";
+      if (sourceType === "BILIBILI") {
+        sources.push({
+          bvid: item.bvid,
+          aid: item.aid,
+          sourceType,
+        });
+      }
+    });
+    sourceVideos.forEach((source) => {
+      sources.push({
+        bvid: source.remoteBvid,
+        aid: source.remoteAid,
+        filePath: source.sourceFilePath || source.remotePath,
+        sourceType: source.sourceType || "LOCAL",
+      });
+    });
+    if (!sources.some((source) => source.bvid || source.aid || source.filePath)) {
+      setMessage("请先选择本地录播或B站视频投稿文件后再填充主播信息");
+      return;
+    }
+    setAuthorMetaFilling(true);
+    setMessage("");
+    try {
+      const meta = await loadSubmissionAuthorMeta(sources);
+      setSubmissionConfig((prev) => ({
+        ...prev,
+        description: mergeAuthorMetaDescription(prev.description, meta),
+      }));
+      setMessage(
+        hasAuthorMetaValue(meta)
+          ? "已从投稿文件填充主播与直播信息，未获取到的字段已留空，可手动补充"
+          : "未从投稿文件获取到主播/直播信息，已生成空白字段，请手动填写",
+      );
+    } catch (error) {
+      setMessage(error?.message || "填充主播信息失败");
+    } finally {
+      setAuthorMetaFilling(false);
+    }
+  };
+
   const handleQuickFillSelect = (task) => {
     const tagList = String(task.tags || "")
       .split(",")
@@ -2643,6 +2713,7 @@ export default function DownloadSection({
           title: submissionConfig.title,
           description: submissionConfig.description || null,
           coverUrl: submissionConfig.coverUrl || null,
+          cover43Url: submissionConfig.cover43Url || null,
           partitionId: Number(submissionConfig.partitionId),
           tags: uniqueTags.join(","),
           topicId: submissionConfig.activityTopicId
@@ -3308,7 +3379,17 @@ export default function DownloadSection({
                       />
                     </div>
                     <div className="space-y-1">
-                      <div className="text-xs text-[var(--desc-color)]">视频描述（可选）</div>
+                      <div className="flex items-center justify-between gap-2 text-xs text-[var(--desc-color)]">
+                        <span>视频描述（可选）</span>
+                        <button
+                          type="button"
+                          className="rounded-full border border-black/10 bg-white px-2 py-1 text-[10px] font-semibold text-[var(--ink)] disabled:opacity-60"
+                          onClick={handleFillDownloadAuthorMeta}
+                          disabled={authorMetaFilling}
+                        >
+                          {authorMetaFilling ? "获取中…" : "填充主播/直播信息"}
+                        </button>
+                      </div>
                       <textarea
                         value={submissionConfig.description}
                         onChange={(event) =>
@@ -3318,69 +3399,123 @@ export default function DownloadSection({
                           }))
                         }
                         placeholder="视频描述"
-                        rows={2}
+                        rows={4}
                         className="w-full"
                       />
                     </div>
                     <div className="space-y-2 rounded-lg border border-[var(--split-color)] bg-white/70 p-3">
                       <div className="text-xs text-[var(--desc-color)]">
-                        视频封面（可选 · 支持从已选视频随机抽帧加字或上传本地图片）
+                        视频封面（可选 · B站 16:9 / 4:3 双比例，默认 16:9；未设置 4:3 时自动沿用 16:9）
                       </div>
-                      <div className="flex flex-wrap items-center gap-3">
-                        <div className="h-[96px] w-[170px] overflow-hidden rounded-lg border border-black/10 bg-black/5">
-                          {downloadCoverPreviewSrc ? (
-                            <img
-                              src={downloadCoverPreviewSrc}
-                              alt="封面预览"
-                              className="h-full w-full object-cover"
-                            />
-                          ) : (
-                            <div className="flex h-full items-center justify-center text-xs text-[var(--desc-color)]">
-                              暂无封面
-                            </div>
-                          )}
-                        </div>
-                        <div className="flex flex-wrap gap-2">
-                          <button
-                            type="button"
-                            className="rounded-full bg-[#1F5BD8] px-3 py-1 text-xs font-semibold text-white hover:bg-[#1F4FB8]"
-                            onClick={handleOpenDownloadFrameCover}
-                          >
-                            从视频抽帧制作
-                          </button>
-                          <button
-                            type="button"
-                            className="rounded-full border border-black/10 bg-white px-3 py-1 text-xs font-semibold text-[var(--ink)]"
-                            onClick={handleSelectCoverFile}
-                          >
-                            本地图片裁剪
-                          </button>
-                          {downloadCoverPreviewSrc ? (
+                      <div className="flex flex-wrap items-start gap-3">
+                        {[
+                          { key: "16:9", label: "16:9 主封面", widthClass: "w-[170px]" },
+                          { key: "4:3", label: "4:3 封面", widthClass: "w-[128px]" },
+                        ].map((slot) => {
+                          const selected = coverRatio === slot.key;
+                          const ownPreview = downloadCoverPreviews[slot.key] || "";
+                          const fallbackPreview =
+                            slot.key === "4:3" && !ownPreview
+                              ? downloadCoverPreviews["16:9"] || ""
+                              : "";
+                          const previewSrc = ownPreview || fallbackPreview;
+                          return (
                             <button
+                              key={slot.key}
                               type="button"
-                              className="rounded-full border border-[#1F5BD8] bg-[#EEF3FF] px-3 py-1 text-xs font-semibold text-[#1F4FB8]"
-                              onClick={() => {
-                                setFrameCoverInitialImage(downloadCoverPreviewSrc);
-                                setFrameCoverOpen(true);
-                              }}
+                              className={`overflow-hidden rounded-lg border bg-black/5 p-1.5 text-left transition ${
+                                selected
+                                  ? "border-[#1F5BD8] ring-2 ring-[#1F5BD8]/20"
+                                  : "border-black/10 hover:border-black/20"
+                              }`}
+                              onClick={() => setCoverRatio(slot.key)}
                             >
-                              当前封面二次创作
+                              <div
+                                className={`${slot.widthClass} h-[96px] overflow-hidden rounded-md border border-black/10 bg-black/5`}
+                              >
+                                {previewSrc ? (
+                                  <div className="relative h-full w-full">
+                                    <img
+                                      src={previewSrc}
+                                      alt={`${slot.key} 封面预览`}
+                                      className={`h-full w-full object-cover ${
+                                        fallbackPreview ? "opacity-45" : ""
+                                      }`}
+                                    />
+                                    {fallbackPreview ? (
+                                      <span className="absolute inset-x-0 bottom-0 bg-black/55 px-1 py-0.5 text-center text-[10px] text-white">
+                                        未设置，沿用 16:9
+                                      </span>
+                                    ) : null}
+                                  </div>
+                                ) : (
+                                  <div className="flex h-full items-center justify-center text-xs text-[var(--desc-color)]">
+                                    暂无封面
+                                  </div>
+                                )}
+                              </div>
+                              <div className="mt-1 flex items-center justify-between gap-2 text-[11px]">
+                                <span
+                                  className={
+                                    selected
+                                      ? "font-semibold text-[#1F4FB8]"
+                                      : "text-[var(--desc-color)]"
+                                  }
+                                >
+                                  {slot.label}
+                                </span>
+                                {selected ? (
+                                  <span className="text-[10px] font-semibold text-[#1F4FB8]">
+                                    当前编辑
+                                  </span>
+                                ) : null}
+                              </div>
                             </button>
-                          ) : null}
+                          );
+                        })}
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          className="rounded-full bg-[#1F5BD8] px-3 py-1 text-xs font-semibold text-white hover:bg-[#1F4FB8]"
+                          onClick={handleOpenDownloadFrameCover}
+                        >
+                          从视频抽帧制作（{coverRatio}）
+                        </button>
+                        <button
+                          type="button"
+                          className="rounded-full border border-black/10 bg-white px-3 py-1 text-xs font-semibold text-[var(--ink)]"
+                          onClick={handleSelectCoverFile}
+                        >
+                          本地图片裁剪（{coverRatio}）
+                        </button>
+                        {activeDownloadCoverPreview ? (
                           <button
                             type="button"
-                            className="rounded-full border border-black/10 bg-white px-3 py-1 text-xs font-semibold text-[var(--ink)] disabled:opacity-60"
-                            onClick={handleClearCover}
-                            disabled={!downloadCoverPreviewSrc}
+                            className="rounded-full border border-[#1F5BD8] bg-[#EEF3FF] px-3 py-1 text-xs font-semibold text-[#1F4FB8]"
+                            onClick={() => {
+                              setFrameCoverInitialImage(activeDownloadCoverPreview);
+                              setFrameCoverOpen(true);
+                            }}
                           >
-                            清空封面
+                            当前封面二次创作
                           </button>
-                        </div>
+                        ) : null}
+                        <button
+                          type="button"
+                          className="rounded-full border border-black/10 bg-white px-3 py-1 text-xs font-semibold text-[var(--ink)] disabled:opacity-60"
+                          onClick={handleClearCover}
+                          disabled={!downloadCoverPreviews[coverRatio]}
+                        >
+                          清空当前比例封面
+                        </button>
                       </div>
                       <div className="text-xs text-[var(--desc-color)]">
-                        {downloadFrameCoverVideos.length > 0
-                          ? `已选 ${downloadFrameCoverVideos.length} 个投稿视频，可选择任意源视频抽帧加字；本地图片裁剪后也支持加字二次创作`
-                          : "请先选择投稿视频后抽帧制作封面，或选择本地图片裁剪后进行二次创作"}
+                        {coverRatio === "4:3" && !downloadCoverPreviews["4:3"]
+                          ? "当前编辑 4:3 封面；未设置时投稿将自动沿用 16:9 封面。"
+                          : downloadFrameCoverVideos.length > 0
+                            ? `当前编辑 ${coverRatio} 封面；已选 ${downloadFrameCoverVideos.length} 个投稿视频，可选择任意源视频抽帧加字；本地图片裁剪后也支持加字二次创作`
+                            : `当前编辑 ${coverRatio} 封面；请先选择投稿视频后抽帧制作封面，或选择本地图片裁剪后进行二次创作`}
                       </div>
                     </div>
                     <VideoFrameCoverModal
@@ -3388,13 +3523,14 @@ export default function DownloadSection({
                       videos={downloadFrameCoverVideos}
                       initialImageUrl={frameCoverInitialImage}
                       defaultText={submissionConfig.title}
+                      aspectRatio={coverRatio === "4:3" ? 4 / 3 : 16 / 9}
                       uploading={Boolean(coverUploading)}
                       onClose={() => {
                         setFrameCoverOpen(false);
                         setFrameCoverInitialImage("");
                       }}
                       onConfirm={async (payload) => {
-                        await handleConfirmCoverCrop(payload);
+                        await handleConfirmCoverCrop({ ...payload, ratio: coverRatio });
                         setFrameCoverOpen(false);
                         setFrameCoverInitialImage("");
                       }}

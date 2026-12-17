@@ -27,6 +27,8 @@ export function buildBasicSnapshot(form, tagList) {
     description: normalizeText(form.description),
     coverUrl: normalizeText(form.coverUrl),
     coverDataReady: normalizeText(form.coverDataUrl) ? "1" : "0",
+    cover43Url: normalizeText(form.cover43Url),
+    cover43DataReady: normalizeText(form.cover43DataUrl) ? "1" : "0",
     partitionId: normalizeText(form.partitionId),
     collectionId: normalizeText(form.collectionId),
     collectionSectionId: normalizeText(form.collectionSectionId),
@@ -85,6 +87,7 @@ export function buildEditBaselineFromDetail(detail) {
         title: task.title || "",
         description: task.description || "",
         coverUrl: task.coverUrl ?? task.cover_url ?? "",
+        cover43Url: task.cover43Url ?? task.cover43_url ?? "",
         partitionId: task.partitionId ?? task.partition_id ?? "",
         collectionId: task.collectionId ?? task.collection_id ?? "",
         collectionSectionId:

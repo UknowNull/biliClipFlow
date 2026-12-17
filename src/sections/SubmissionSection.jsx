@@ -47,6 +47,8 @@ export default function SubmissionSection({
     coverUrl: "",
     coverLocalPath: "",
     coverDataUrl: "",
+    cover43Url: "",
+    cover43DataUrl: "",
     partitionId: "",
     collectionId: "",
     collectionSectionId: "",
@@ -257,6 +259,7 @@ export default function SubmissionSection({
   const [secondaryCoverOpen, setSecondaryCoverOpen] = useState(false);
   const [localCoverDataPreviewSrc, setLocalCoverDataPreviewSrc] = useState("");
   const [coverProxyPreviewSrc, setCoverProxyPreviewSrc] = useState("");
+  const [cover43ProxyPreviewSrc, setCover43ProxyPreviewSrc] = useState("");
   const [submittingEdit, setSubmittingEdit] = useState(false);
   const [editBaseline, setEditBaseline] = useState(null);
   const lastDetailTaskIdRef = useRef(null);
@@ -356,13 +359,16 @@ export default function SubmissionSection({
     return selected ? [selected, ...filtered] : filtered;
   })();
   const {
+    coverRatio,
+    setCoverRatio,
+    coverRatioConfig,
     coverAspectRatio,
     coverMinWidth,
     coverMinHeight,
     coverCropOpen,
     coverCropSourceUrl,
     coverUploading,
-    coverPreviewUrl,
+    coverPreviewUrls,
     resetCoverState,
     handleSelectCoverFile,
     handleCloseCoverCrop,
@@ -2352,6 +2358,7 @@ export default function SubmissionSection({
     const activityTitle = task.activityTitle ?? task.activity_title;
     const coverUrl = task.coverUrl ?? task.cover_url;
     const coverLocalPath = task.coverLocalPath ?? task.cover_local_path;
+    const cover43Url = task.cover43Url ?? task.cover43_url;
     const baiduSyncEnabled = task.baiduSyncEnabled ?? task.baidu_sync_enabled;
     const baiduSyncPath = task.baiduSyncPath ?? task.baidu_sync_path;
     const baiduSyncFilename = task.baiduSyncFilename ?? task.baidu_sync_filename;
@@ -2366,6 +2373,8 @@ export default function SubmissionSection({
       coverUrl: coverUrl || "",
       coverLocalPath: coverLocalPath || "",
       coverDataUrl: "",
+      cover43Url: cover43Url || "",
+      cover43DataUrl: "",
       partitionId: partitionId ? String(partitionId) : "",
       collectionId: collectionId ? String(collectionId) : "",
       collectionSectionId: collectionSectionId ? String(collectionSectionId) : "",
@@ -2404,6 +2413,7 @@ export default function SubmissionSection({
     const activityTitle = task.activityTitle ?? task.activity_title;
     const coverUrl = task.coverUrl ?? task.cover_url;
     const coverLocalPath = task.coverLocalPath ?? task.cover_local_path;
+    const cover43Url = task.cover43Url ?? task.cover43_url;
     const videoType = task.videoType ?? task.video_type;
     const segmentPrefix = task.segmentPrefix ?? task.segment_prefix;
     const baiduSyncEnabled = task.baiduSyncEnabled ?? task.baidu_sync_enabled;
@@ -2419,6 +2429,8 @@ export default function SubmissionSection({
       coverUrl: coverUrl || "",
       coverLocalPath: coverLocalPath || "",
       coverDataUrl: "",
+      cover43Url: cover43Url || "",
+      cover43DataUrl: "",
       partitionId: partitionId ? String(partitionId) : "",
       collectionId: collectionId ? String(collectionId) : "",
       collectionSectionId: collectionSectionId ? String(collectionSectionId) : "",
@@ -3322,9 +3334,17 @@ export default function SubmissionSection({
     ? normalizeCoverPreviewSrc(convertFileSrc(taskForm.coverLocalPath))
     : "";
   const localCoverPreviewSrc = localCoverDataPreviewSrc || localCoverFilePreviewSrc;
-  const sessionCoverPreviewSrc = taskForm.coverDataUrl ? coverPreviewUrl : "";
+  const sessionCoverPreviewSrc = taskForm.coverDataUrl
+    ? coverPreviewUrls["16:9"] || ""
+    : "";
   const rawCoverPreviewSrc = normalizeCoverPreviewSrc(
     sessionCoverPreviewSrc || localCoverPreviewSrc || taskForm.coverUrl,
+  );
+  const sessionCover43PreviewSrc = taskForm.cover43DataUrl
+    ? coverPreviewUrls["4:3"] || taskForm.cover43DataUrl
+    : "";
+  const rawCover43PreviewSrc = normalizeCoverPreviewSrc(
+    sessionCover43PreviewSrc || taskForm.cover43Url,
   );
   useEffect(() => {
     if (!coverPreviewModalOpen) {
@@ -3386,7 +3406,54 @@ export default function SubmissionSection({
       active = false;
     };
   }, [rawCoverPreviewSrc]);
+  useEffect(() => {
+    let active = true;
+    const raw = String(rawCover43PreviewSrc || "").trim();
+    if (!raw) {
+      setCover43ProxyPreviewSrc("");
+      return () => {
+        active = false;
+      };
+    }
+    if (!/^https?:\/\//i.test(raw)) {
+      setCover43ProxyPreviewSrc("");
+      return () => {
+        active = false;
+      };
+    }
+    const cached = coverProxyCacheRef.current.get(raw);
+    if (cached) {
+      setCover43ProxyPreviewSrc(cached);
+      return () => {
+        active = false;
+      };
+    }
+    setCover43ProxyPreviewSrc("");
+    const loadCoverProxy = async () => {
+      try {
+        const data = await invokeCommand("video_proxy_image", { url: raw });
+        if (!active) {
+          return;
+        }
+        const normalized = normalizeCoverPreviewSrc(data);
+        if (!normalized) {
+          return;
+        }
+        coverProxyCacheRef.current.set(raw, normalized);
+        setCover43ProxyPreviewSrc(normalized);
+      } catch (_) {
+        if (active) {
+          setCover43ProxyPreviewSrc("");
+        }
+      }
+    };
+    loadCoverProxy();
+    return () => {
+      active = false;
+    };
+  }, [rawCover43PreviewSrc]);
   const coverPreviewSrc = coverProxyPreviewSrc || rawCoverPreviewSrc;
+  const cover43PreviewSrc = cover43ProxyPreviewSrc || rawCover43PreviewSrc;
   
   const closeCoverPreviewModal = () => {
     setCoverPreviewModalOpen(false);
@@ -3511,6 +3578,11 @@ export default function SubmissionSection({
         collectionTreeSections={collectionTreeSections}
         collectionTreeValue={collectionTreeValue}
         collections={collections}
+        coverRatio={coverRatio}
+        setCoverRatio={setCoverRatio}
+        coverRatioConfig={coverRatioConfig}
+        coverAspectRatio={coverAspectRatio}
+        coverPreviews={{ "16:9": coverPreviewSrc, "4:3": cover43PreviewSrc }}
         coverPreviewSrc={coverPreviewSrc}
         coverUploading={coverUploading}
         handleConfirmCoverCrop={handleConfirmCoverCrop}
@@ -3996,7 +4068,9 @@ export default function SubmissionSection({
         collectionSectionOptions={collectionSectionOptions}
         collectionTreeSections={collectionTreeSections}
         collectionTreeValue={collectionTreeValue}
-        coverPreviewSrc={coverPreviewSrc}
+        coverPreviews={{ "16:9": coverPreviewSrc, "4:3": cover43PreviewSrc }}
+        coverRatio={coverRatio}
+        setCoverRatio={setCoverRatio}
         coverUploading={coverUploading}
         defaultBaiduSyncPath={defaultBaiduSyncPath}
         deleteMergedSubmitting={deleteMergedSubmitting}

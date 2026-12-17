@@ -307,7 +307,7 @@ pub(super) fn load_tasks(
       let sql = format!(
         "SELECT st.task_id, st.status, st.priority, st.priority_at, st.title, st.description, st.cover_url, st.cover_local_path, st.partition_id, st.tags, st.topic_id, st.mission_id, st.activity_title, st.video_type, st.collection_id, st.bvid, st.aid, st.remote_state, st.reject_reason, st.created_at, st.updated_at, st.segment_prefix, st.import_mode, st.source_type, wc.configuration_data, st.baidu_sync_enabled, st.baidu_sync_path, st.baidu_sync_filename, COALESCE(st.remote_status_ignored, 0), \
                 CASE WHEN EXISTS (SELECT 1 FROM task_relations tr WHERE tr.submission_task_id = st.task_id) THEN 1 ELSE 0 END, \
-                wi.status, wi.current_step, wi.progress, wi.error_message, st.collection_section_id, st.remote_state_desc \
+                wi.status, wi.current_step, wi.progress, wi.error_message, st.collection_section_id, st.remote_state_desc, st.cover43_url \
          FROM submission_task st \
          LEFT JOIN workflow_instances wi ON wi.instance_id = ( \
            SELECT latest_wi.instance_id FROM workflow_instances latest_wi \
@@ -348,7 +348,7 @@ pub(super) fn load_task_record(
       conn.query_row(
         "SELECT st.task_id, st.status, st.priority, st.priority_at, st.title, st.description, st.cover_url, st.cover_local_path, st.partition_id, st.tags, st.topic_id, st.mission_id, st.activity_title, st.video_type, st.collection_id, st.bvid, st.aid, st.remote_state, st.reject_reason, st.created_at, st.updated_at, st.segment_prefix, st.import_mode, st.source_type, wc.configuration_data, st.baidu_sync_enabled, st.baidu_sync_path, st.baidu_sync_filename, COALESCE(st.remote_status_ignored, 0), \
                 CASE WHEN EXISTS (SELECT 1 FROM task_relations tr WHERE tr.submission_task_id = st.task_id) THEN 1 ELSE 0 END, \
-                wi.status, wi.current_step, wi.progress, wi.error_message, st.collection_section_id, st.remote_state_desc \
+                wi.status, wi.current_step, wi.progress, wi.error_message, st.collection_section_id, st.remote_state_desc, st.cover43_url \
          FROM submission_task st \
          LEFT JOIN workflow_instances wi ON wi.instance_id = ( \
            SELECT latest_wi.instance_id FROM workflow_instances latest_wi \

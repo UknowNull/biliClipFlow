@@ -3,7 +3,8 @@
   "bundle": {
     "resources": [
       "bin/macos/*",
-      "bin/README.txt"
+      "bin/README.txt",
+      "resources/inpaint/*"
     ]
   }
 }

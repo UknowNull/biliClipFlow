@@ -43,7 +43,8 @@
       "bin/macos/*",
       "bin/windows/*",
       "bin/linux/*",
-      "bin/README.txt"
+      "bin/README.txt",
+      "resources/inpaint/*"
     ],
     "icon": [
       "icons/32x32.png",

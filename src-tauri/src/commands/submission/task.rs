@@ -41,6 +41,7 @@ pub async fn submission_create(
     });
     let normalized_cover_url = normalize_optional_text(request.task.cover_url.clone());
     let normalized_cover_data_url = normalize_optional_text(request.task.cover_data_url.clone());
+    let normalized_cover43_url = normalize_optional_text(request.task.cover43_url.clone());
     let cover_local_path = match normalized_cover_data_url.as_deref() {
         Some(data_url) => match save_task_cover_image_from_data_url(&context, &task_id, data_url) {
             Ok(path) => Some(path),
@@ -102,8 +103,8 @@ pub async fn submission_create(
       None
     };
     conn.execute(
-      "INSERT INTO submission_task (task_id, status, priority, priority_at, title, description, cover_url, cover_local_path, partition_id, tags, topic_id, mission_id, activity_title, video_type, collection_id, collection_section_id, bvid, aid, created_at, updated_at, bilibili_uid, baidu_uid, segment_prefix, baidu_sync_enabled, baidu_sync_path, baidu_sync_filename, source_type) \
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, NULL, NULL, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
+      "INSERT INTO submission_task (task_id, status, priority, priority_at, title, description, cover_url, cover_local_path, partition_id, tags, topic_id, mission_id, activity_title, video_type, collection_id, collection_section_id, bvid, aid, created_at, updated_at, bilibili_uid, baidu_uid, segment_prefix, baidu_sync_enabled, baidu_sync_path, baidu_sync_filename, source_type, cover43_url) \
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, NULL, NULL, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
       params![
         &task_id,
         initial_status,
@@ -134,6 +135,7 @@ pub async fn submission_create(
         request.task.baidu_sync_path.as_deref(),
         normalized_baidu_sync_filename.as_deref(),
         source_type.as_str(),
+        normalized_cover43_url.as_deref(),
       ],
     )?;
     append_log(

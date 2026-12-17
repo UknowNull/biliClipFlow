@@ -25,6 +25,11 @@ export default function SubmissionDetailView({
   collectionSectionOptions,
   collectionTreeSections,
   collectionTreeValue,
+  coverPreviews = {},
+  coverRatio = "16:9",
+  setCoverRatio,
+  coverRatioConfig,
+  coverAspectRatio,
   coverPreviewSrc,
   coverUploading,
   defaultBaiduSyncPath,
@@ -130,6 +135,7 @@ export default function SubmissionDetailView({
 
   const [checkingFrameCoverVideos, setCheckingFrameCoverVideos] = useState(false);
   const [frameCoverVideos, setFrameCoverVideos] = useState([]);
+  const [frameCoverInitialImage, setFrameCoverInitialImage] = useState("");
 
   const [retryingSegmentIds, setRetryingSegmentIds] = useState(() => new Set());
 
@@ -187,6 +193,7 @@ export default function SubmissionDetailView({
       if (!videos.length) {
         setMessage("未找到可抽帧的本地视频，请检查文件路径或选择本地图片。");
       }
+      setFrameCoverInitialImage("");
       setFrameCoverVideos(videos);
     } finally {
       setCheckingFrameCoverVideos(false);
@@ -634,6 +641,7 @@ export default function SubmissionDetailView({
           description: taskForm.description || null,
           coverUrl: taskForm.coverUrl || null,
           coverDataUrl: taskForm.coverDataUrl || null,
+          cover43Url: taskForm.cover43Url || null,
           partitionId: Number(taskForm.partitionId),
           collectionId: selectedCollectionId,
           collectionSectionId: selectedCollectionSectionId,
@@ -1164,61 +1172,155 @@ export default function SubmissionDetailView({
                       />
                     </div>
                     <div className="space-y-2">
-                      <div className="text-xs text-[var(--muted)]">视频封面</div>
-                      <div className="flex flex-wrap items-center gap-3">
-                        <div className="h-[120px] w-[192px] overflow-hidden rounded-lg border border-black/10 bg-black/5">
-                          {coverPreviewSrc ? (
-                            <img
-                              src={coverPreviewSrc}
-                              alt="封面预览"
-                              className="h-full w-full object-cover"
-                            />
-                          ) : (
-                            <div className="flex h-full items-center justify-center text-xs text-[var(--muted)]">
-                              暂无封面
-                            </div>
-                          )}
-                        </div>
-                        <div className="flex flex-wrap gap-2">
+                      <div className="text-xs text-[var(--muted)]">
+                        视频封面（B站 16:9 / 4:3 双比例，默认 16:9；未设置 4:3 时自动沿用 16:9）
+                      </div>
+                      <div className="flex flex-wrap items-start gap-3">
+                        {[
+                          { key: "16:9", label: "16:9 主封面", widthClass: "w-[192px]" },
+                          { key: "4:3", label: "4:3 封面", widthClass: "w-[160px]" },
+                        ].map((slot) => {
+                          const ownPreview =
+                            slot.key === "16:9"
+                              ? coverPreviews?.["16:9"] || coverPreviewSrc || ""
+                              : coverPreviews?.["4:3"] || "";
+                          const fallbackPreview =
+                            slot.key === "4:3" && !ownPreview
+                              ? coverPreviews?.["16:9"] || coverPreviewSrc || ""
+                              : "";
+                          const previewSrc = ownPreview || fallbackPreview;
+                          const selected = (coverRatio || "16:9") === slot.key;
+                          return (
+                            <button
+                              key={slot.key}
+                              type="button"
+                              className={`overflow-hidden rounded-xl border bg-black/5 p-2 text-left transition ${
+                                selected
+                                  ? "border-[#1F5BD8] ring-2 ring-[#1F5BD8]/20"
+                                  : "border-black/10 hover:border-black/20"
+                              }`}
+                              onClick={() => setCoverRatio?.(slot.key)}
+                            >
+                              <div
+                                className={`${slot.widthClass} h-[120px] overflow-hidden rounded-lg border border-black/10 bg-black/5`}
+                              >
+                                {previewSrc ? (
+                                  <div className="relative h-full w-full">
+                                    <img
+                                      src={previewSrc}
+                                      alt={`${slot.key} 封面预览`}
+                                      className={`h-full w-full object-cover ${
+                                        fallbackPreview ? "opacity-45" : ""
+                                      }`}
+                                    />
+                                    {fallbackPreview ? (
+                                      <span className="absolute inset-x-0 bottom-0 bg-black/55 px-1 py-0.5 text-center text-[10px] text-white">
+                                        未设置，沿用 16:9
+                                      </span>
+                                    ) : null}
+                                  </div>
+                                ) : (
+                                  <div className="flex h-full items-center justify-center text-xs text-[var(--muted)]">
+                                    暂无封面
+                                  </div>
+                                )}
+                              </div>
+                              <div className="mt-1 flex items-center justify-between gap-2 text-[11px]">
+                                <span
+                                  className={
+                                    selected
+                                      ? "font-semibold text-[#1F4FB8]"
+                                      : "text-[var(--muted)]"
+                                  }
+                                >
+                                  {slot.label}
+                                </span>
+                                {selected ? (
+                                  <span className="text-[10px] font-semibold text-[#1F4FB8]">
+                                    当前编辑
+                                  </span>
+                                ) : null}
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          className="rounded-full bg-[#1F5BD8] px-3 py-1 text-xs font-semibold text-white hover:bg-[#1F4FB8] disabled:opacity-60"
+                          onClick={openFrameCover}
+                          disabled={checkingFrameCoverVideos || coverUploading || submittingEdit}
+                        >
+                          {checkingFrameCoverVideos
+                            ? "检查本地视频中…"
+                            : `从视频抽帧制作（${coverRatio || "16:9"}）`}
+                        </button>
+                        <button
+                          type="button"
+                          className="rounded-full border border-black/10 bg-white px-3 py-1 text-xs font-semibold text-[var(--ink)]"
+                          onClick={handleSelectCoverFile}
+                          disabled={checkingFrameCoverVideos}
+                        >
+                          本地图片裁剪（{coverRatio || "16:9"}）
+                        </button>
+                        {(coverPreviews?.[coverRatio || "16:9"] ||
+                          ((coverRatio || "16:9") === "4:3"
+                            ? coverPreviews?.["16:9"] || coverPreviewSrc
+                            : "")) ? (
                           <button
                             type="button"
-                            className="rounded-full bg-[#1F5BD8] px-3 py-1 text-xs font-semibold text-white hover:bg-[#1F4FB8] disabled:opacity-60"
-                            onClick={openFrameCover}
-                            disabled={checkingFrameCoverVideos || coverUploading || submittingEdit}
+                            className="rounded-full border border-[#1F5BD8] bg-[#EEF3FF] px-3 py-1 text-xs font-semibold text-[#1F4FB8]"
+                            onClick={() => {
+                              setFrameCoverInitialImage(
+                                coverPreviews?.[coverRatio || "16:9"] ||
+                                  ((coverRatio || "16:9") === "4:3"
+                                    ? coverPreviews?.["16:9"] || coverPreviewSrc || ""
+                                    : ""),
+                              );
+                              setFrameCoverVideos([]);
+                            }}
                           >
-                            {checkingFrameCoverVideos ? "检查本地视频中…" : "从视频抽帧制作"}
+                            当前封面二次创作
                           </button>
-                          <button
-                            type="button"
-                            className="rounded-full border border-black/10 bg-white px-3 py-1 text-xs font-semibold text-[var(--ink)]"
-                            onClick={handleSelectCoverFile}
-                            disabled={checkingFrameCoverVideos}
-                          >
-                            本地图片裁剪
-                          </button>
-                          <button
-                            type="button"
-                            className="rounded-full border border-black/10 bg-white px-3 py-1 text-xs font-semibold text-[var(--ink)] disabled:opacity-60"
-                            onClick={handleClearCover}
-                            disabled={!coverPreviewSrc || checkingFrameCoverVideos}
-                          >
-                            清空封面
-                          </button>
-                        </div>
+                        ) : null}
+                        <button
+                          type="button"
+                          className="rounded-full border border-black/10 bg-white px-3 py-1 text-xs font-semibold text-[var(--ink)] disabled:opacity-60"
+                          onClick={handleClearCover}
+                          disabled={
+                            !((coverRatio || "16:9") === "16:9"
+                              ? coverPreviews?.["16:9"] || coverPreviewSrc
+                              : coverPreviews?.["4:3"]) || checkingFrameCoverVideos
+                          }
+                        >
+                          清空当前比例封面
+                        </button>
                       </div>
                       <div className="text-xs text-[var(--muted)]">
-                        本地图片裁剪比例固定 16:10，建议最小尺寸 960x600
+                        {(coverRatio || "16:9") === "4:3" && !coverPreviews?.["4:3"]
+                          ? "当前编辑 4:3 封面；未设置时投稿将自动沿用 16:9 封面。"
+                          : "支持抽帧、裁剪与二次创作，保存后按当前比例写入封面。"}
                       </div>
                     </div>
                     <VideoFrameCoverModal
-                      open={frameCoverVideos.length > 0}
+                      open={frameCoverVideos.length > 0 || Boolean(frameCoverInitialImage)}
                       videos={frameCoverVideos}
+                      initialImageUrl={frameCoverInitialImage}
                       defaultText={taskForm.title}
+                      aspectRatio={(coverRatio || "16:9") === "4:3" ? 4 / 3 : 16 / 9}
                       uploading={coverUploading}
-                      onClose={() => setFrameCoverVideos([])}
-                      onConfirm={async (payload) => {
-                        await handleConfirmCoverCrop(payload);
+                      onClose={() => {
                         setFrameCoverVideos([]);
+                        setFrameCoverInitialImage("");
+                      }}
+                      onConfirm={async (payload) => {
+                        await handleConfirmCoverCrop({
+                          ...payload,
+                          ratio: coverRatio || "16:9",
+                        });
+                        setFrameCoverVideos([]);
+                        setFrameCoverInitialImage("");
                       }}
                     />
                     <div className="grid gap-3 lg:grid-cols-2">

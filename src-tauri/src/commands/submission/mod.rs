@@ -55,9 +55,11 @@ use crate::AppState;
 
 // 按职责拆分的子模块；各子模块通过 `use super::*` 共享本模块的类型与导入，
 // 这里再整体重导出，保持 `commands::submission::xxx` 的对外路径不变。
+mod author_meta;
 mod baidu;
 mod edit;
 mod import_export;
+mod inpaint;
 mod media;
 mod queue;
 mod remote;
@@ -67,9 +69,11 @@ mod task;
 mod upload;
 mod util;
 mod workflow;
+pub use self::author_meta::*;
 pub use self::baidu::*;
 pub use self::edit::*;
 pub use self::import_export::*;
+pub use self::inpaint::*;
 pub use self::media::*;
 pub use self::queue::*;
 pub use self::remote::*;
@@ -136,6 +140,7 @@ pub struct SubmissionTaskInput {
     pub description: Option<String>,
     pub cover_url: Option<String>,
     pub cover_data_url: Option<String>,
+    pub cover43_url: Option<String>,
     pub partition_id: i64,
     pub collection_id: Option<i64>,
     pub collection_section_id: Option<i64>,
@@ -255,6 +260,7 @@ pub struct SubmissionEditTaskInput {
     pub description: Option<String>,
     pub cover_url: Option<String>,
     pub cover_data_url: Option<String>,
+    pub cover43_url: Option<String>,
     pub partition_id: i64,
     pub collection_id: Option<i64>,
     pub collection_section_id: Option<i64>,
@@ -429,6 +435,7 @@ pub struct SubmissionTaskRecord {
     pub title: String,
     pub description: Option<String>,
     pub cover_url: Option<String>,
+    pub cover43_url: Option<String>,
     pub cover_local_path: Option<String>,
     pub partition_id: i64,
     pub tags: Option<String>,
@@ -1255,6 +1262,7 @@ mod tests {
             title: "test".to_string(),
             description: None,
             cover_url: None,
+            cover43_url: None,
             cover_local_path: None,
             partition_id: 21,
             tags: Some("tag".to_string()),
@@ -1965,6 +1973,37 @@ mod tests {
 
         assert!(add_payload.get("season_id").is_none());
         assert!(edit_payload.get("season_id").is_none());
+    }
+
+    #[test]
+    fn submission_payload_uses_cover43_or_falls_back_to_cover() {
+        let mut task = build_test_task(IMPORT_MODE_NON_SEGMENTED, false);
+        task.cover_url = Some("https://i0.hdslb.com/cover-169.jpg".to_string());
+        task.cover43_url = None;
+        let parts = vec![UploadedVideoPart {
+            filename: "uploaded-file".to_string(),
+            cid: 2001,
+            title: "P1".to_string(),
+        }];
+
+        let add_payload = build_add_payload(&task, &parts);
+        assert_eq!(
+            add_payload.get("cover43").and_then(Value::as_str),
+            Some("https://i0.hdslb.com/cover-169.jpg")
+        );
+
+        let mut edit_payload = build_edit_payload(&task, &parts, 4001, false);
+        assert_eq!(
+            edit_payload.get("cover43").and_then(Value::as_str),
+            Some("https://i0.hdslb.com/cover-169.jpg")
+        );
+
+        task.cover43_url = Some("https://i0.hdslb.com/cover-43.jpg".to_string());
+        edit_payload = build_edit_payload(&task, &parts, 4001, false);
+        assert_eq!(
+            edit_payload.get("cover43").and_then(Value::as_str),
+            Some("https://i0.hdslb.com/cover-43.jpg")
+        );
     }
 
     #[test]

@@ -19,7 +19,7 @@ function resolveFrameSpec(width, height, aspectRatio, minWidth, minHeight) {
     return { ready: false };
   }
   const tooSmall = maxWidth < minAllowedWidth;
-  // Initialize with the largest 16:10 frame that fits the uploaded image.
+  // Initialize with the largest frame of the target aspect ratio that fits the uploaded image.
   const defaultWidth = maxWidth;
   const defaultHeight = Math.floor(defaultWidth / aspectRatio);
   return {
@@ -37,9 +37,9 @@ function resolveFrameSpec(width, height, aspectRatio, minWidth, minHeight) {
 export default function CoverCropModal({
   open,
   imageSrc,
-  aspectRatio = 16 / 10,
+  aspectRatio = 16 / 9,
   minWidth = 960,
-  minHeight = 600,
+  minHeight = 540,
   submitting = false,
   onClose,
   onConfirm,
@@ -63,6 +63,12 @@ export default function CoverCropModal({
   const [framePos, setFramePos] = useState({ x: 0, y: 0 });
   const [dragging, setDragging] = useState(false);
   const [localError, setLocalError] = useState("");
+  const ratioLabel =
+    Math.abs(aspectRatio - 4 / 3) < 0.01
+      ? "4:3"
+      : Math.abs(aspectRatio - 16 / 9) < 0.01
+        ? "16:9"
+        : `${Number(aspectRatio || 1).toFixed(2)}:1`;
 
   const frameSpec = useMemo(() => {
     return resolveFrameSpec(
@@ -175,6 +181,9 @@ export default function CoverCropModal({
 
   const handleFramePointerDown = (event) => {
     if (!frameSpec.ready || frameSpec.tooSmall || submitting) {
+      return;
+    }
+    if (frameSpec.maxX <= 0 && frameSpec.maxY <= 0) {
       return;
     }
     const image = imageRef.current;
@@ -298,7 +307,7 @@ export default function CoverCropModal({
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 px-4">
       <div className="w-full max-w-5xl rounded-2xl bg-white p-5 shadow-lg">
         <div className="flex items-center justify-between gap-3">
-          <div className="text-sm font-semibold text-[var(--ink)]">封面裁剪（16:10）</div>
+          <div className="text-sm font-semibold text-[var(--ink)]">封面裁剪（{ratioLabel}）</div>
           <button
             className="rounded-full border border-black/10 bg-white px-3 py-1 text-xs font-semibold text-[var(--ink)]"
             onClick={onClose}
@@ -310,7 +319,23 @@ export default function CoverCropModal({
 
         <div className="mt-4 grid gap-4 lg:grid-cols-[1fr_340px]">
           <div className="rounded-xl border border-black/10 bg-black/5 p-3">
-            <div className="relative mx-auto w-fit max-w-full overflow-hidden rounded-lg">
+            <div
+              className={`relative mx-auto w-fit max-w-full touch-none select-none overflow-hidden rounded-lg ${
+                frameSpec.ready &&
+                !frameSpec.tooSmall &&
+                !submitting &&
+                (frameSpec.maxX > 0 || frameSpec.maxY > 0)
+                  ? dragging
+                    ? "cursor-grabbing"
+                    : "cursor-grab"
+                  : ""
+              }`}
+              onPointerDown={handleFramePointerDown}
+              onPointerMove={handleFramePointerMove}
+              onPointerUp={handleFramePointerUp}
+              onPointerCancel={handleFramePointerUp}
+              onDragStart={(event) => event.preventDefault()}
+            >
               <img
                 ref={imageRef}
                 src={imageSrc}
@@ -322,14 +347,8 @@ export default function CoverCropModal({
               />
               {frameSpec.ready && !frameSpec.tooSmall ? (
                 <div
-                  className={`absolute border-2 border-white shadow-[0_0_0_9999px_rgba(0,0,0,0.35)] ${
-                    submitting ? "cursor-not-allowed" : dragging ? "cursor-grabbing" : "cursor-grab"
-                  }`}
+                  className="pointer-events-none absolute border-2 border-white shadow-[0_0_0_9999px_rgba(0,0,0,0.35)]"
                   style={frameStyle}
-                  onPointerDown={handleFramePointerDown}
-                  onPointerMove={handleFramePointerMove}
-                  onPointerUp={handleFramePointerUp}
-                  onPointerCancel={handleFramePointerUp}
                 >
                   <div className="pointer-events-none absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 rounded bg-black/40 px-2 py-0.5 text-[10px] text-white">
                     拖动裁剪框
@@ -347,7 +366,7 @@ export default function CoverCropModal({
               裁剪框尺寸：{frameSpec.ready ? `${frameSpec.width} x ${frameSpec.height}` : "-"}
             </div>
             <div className="text-xs text-[var(--muted)]">
-              最小要求：{minWidth} x {minHeight}（16:10）
+              最小要求：{minWidth} x {minHeight}（{ratioLabel}）
             </div>
             {frameSpec.ready && !frameSpec.tooSmall ? (
               <div className="text-xs text-[var(--muted)]">
@@ -358,8 +377,18 @@ export default function CoverCropModal({
               <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
                 图片尺寸不足，至少需要 {minWidth}x{minHeight}
               </div>
+            ) : frameSpec.ready && !frameSpec.tooSmall ? (
+              frameSpec.maxX > 0 || frameSpec.maxY > 0 ? (
+                <div className="text-xs text-[var(--muted)]">
+                  请在左侧直接拖动裁剪框选择封面区域。
+                </div>
+              ) : (
+                <div className="text-xs text-[var(--muted)]">
+                  图片比例与 {ratioLabel} 一致，无需拖动裁剪，可直接确认。
+                </div>
+              )
             ) : (
-              <div className="text-xs text-[var(--muted)]">请在左侧直接拖动裁剪框选择封面区域。</div>
+              <div className="text-xs text-[var(--muted)]">正在加载封面原图…</div>
             )}
             <canvas
               ref={previewCanvasRef}

@@ -320,6 +320,8 @@ export default function SubmissionListView({
       coverUrl: "",
       coverLocalPath: "",
       coverDataUrl: "",
+      cover43Url: "",
+      cover43DataUrl: "",
       partitionId: "",
       collectionId: "",
       collectionSectionId: "",

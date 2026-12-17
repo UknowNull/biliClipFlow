@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { invokeCommand } from "../lib/tauri";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   COVER_FONTS,
   drawCover,
@@ -34,6 +35,7 @@ export default function VideoFrameCoverModal({
   videos = [],
   initialImageUrl = "",
   defaultText = "",
+  aspectRatio = 16 / 9,
   uploading = false,
   onClose,
   onConfirm,
@@ -41,10 +43,20 @@ export default function VideoFrameCoverModal({
   const [selectedVideoId, setSelectedVideoId] = useState("");
   const [frameInfo, setFrameInfo] = useState(null); // { time, duration, dataUrl } | null
   const [usingCustomImage, setUsingCustomImage] = useState(false);
+  const [fitMode, setFitMode] = useState("cover");
   const [img, setImg] = useState(null);
   const [extracting, setExtracting] = useState(false);
+  const [livePreviewLoading, setLivePreviewLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
   const [seekSec, setSeekSec] = useState(0);
+  const [textRemoveMode, setTextRemoveMode] = useState(false);
+  const [textBoxes, setTextBoxes] = useState([]);
+  const [textBoxDraft, setTextBoxDraft] = useState(null);
+  const [inpaintEngines, setInpaintEngines] = useState([]);
+  const [inpaintEngine, setInpaintEngine] = useState("");
+  const [inpaintBusy, setInpaintBusy] = useState(false);
+  const [importingModel, setImportingModel] = useState(false);
+  const [inpaintMessage, setInpaintMessage] = useState("");
 
   const [spec, setSpec] = useState(() => ({
     version: 1,
@@ -58,6 +70,9 @@ export default function VideoFrameCoverModal({
   const canvasRef = useRef(null);
   const drag = useRef(null);
   const reqSeq = useRef(0);
+  const seekTimerRef = useRef(null);
+  const latestSeekRef = useRef(0);
+  const boxDragRef = useRef(null);
 
   const activeVideo =
     videos.find((v) => v.id === selectedVideoId) || videos[0] || null;
@@ -66,11 +81,36 @@ export default function VideoFrameCoverModal({
   useEffect(() => {
     if (!open) return;
     let alive = true;
+    if (seekTimerRef.current) {
+      clearTimeout(seekTimerRef.current);
+      seekTimerRef.current = null;
+    }
     const first = videos[0] || null;
     setSelectedVideoId(first?.id || "");
     setFrameInfo(null);
     setImg(null);
+    setFitMode("cover");
+    setExtracting(false);
+    setLivePreviewLoading(false);
     setErrorMsg("");
+    setTextRemoveMode(false);
+    setTextBoxes([]);
+    setTextBoxDraft(null);
+    setInpaintMessage("");
+    setInpaintBusy(false);
+    setImportingModel(false);
+    invokeCommand("submission_inpaint_engines")
+      .then((list) => {
+        if (!alive) return;
+        const engines = Array.isArray(list) ? list : [];
+        setInpaintEngines(engines);
+        setInpaintEngine((prev) =>
+          engines.some((item) => item.id === prev && item.available)
+            ? prev
+            : engines.find((item) => item.available)?.id || "",
+        );
+      })
+      .catch(() => {});
 
     const initialTexts = splitCoverText(
       String(defaultText || "").replace(/^【[^】]*】/, "").trim(),
@@ -93,6 +133,12 @@ export default function VideoFrameCoverModal({
         .then((loaded) => {
           if (!alive) return;
           setImg(loaded);
+          const sourceRatio =
+            loaded.naturalWidth > 0 && loaded.naturalHeight > 0
+              ? loaded.naturalWidth / loaded.naturalHeight
+              : aspectRatio;
+          const mismatch = Math.abs(sourceRatio - aspectRatio) / aspectRatio > 0.02;
+          setFitMode(mismatch ? "contain" : "cover");
         })
         .catch((err) => {
           if (alive) setErrorMsg(err?.message || "加载底图失败");
@@ -111,17 +157,36 @@ export default function VideoFrameCoverModal({
 
     return () => {
       alive = false;
+      if (seekTimerRef.current) {
+        clearTimeout(seekTimerRef.current);
+        seekTimerRef.current = null;
+      }
     };
   }, [open, initialImageUrl]);
 
-  const extractFrame = async (video, explicitTime = null, isAlive = () => true) => {
+  const extractFrame = async (
+    video,
+    explicitTime = null,
+    isAlive = () => true,
+    options = {},
+  ) => {
+    const { silent = false } = options;
     if (!video) {
-      setErrorMsg("请先选择要投稿的视频");
+      if (!silent) setErrorMsg("请先选择要投稿的视频");
       return;
     }
+    if (!silent && seekTimerRef.current) {
+      clearTimeout(seekTimerRef.current);
+      seekTimerRef.current = null;
+    }
     const seq = ++reqSeq.current;
-    setExtracting(true);
-    setErrorMsg("");
+    if (silent) {
+      setLivePreviewLoading(true);
+    } else {
+      setLivePreviewLoading(false);
+      setExtracting(true);
+      setErrorMsg("");
+    }
     try {
       await ensureCoverFonts();
       const res = await invokeCommand("submission_extract_video_frame", {
@@ -140,17 +205,55 @@ export default function VideoFrameCoverModal({
       if (!isAlive() || seq !== reqSeq.current) return;
       setUsingCustomImage(false);
       setFrameInfo(res);
-      setSeekSec(Math.round((res.time || 0) * 10) / 10);
+      if (!silent) {
+        setSeekSec(Math.round((res.time || 0) * 10) / 10);
+        setTextBoxes([]);
+        setTextBoxDraft(null);
+        setInpaintMessage("");
+      }
       setImg(loaded);
     } catch (err) {
-      if (isAlive() && seq === reqSeq.current) {
+      if (isAlive() && seq === reqSeq.current && !silent) {
         setErrorMsg(err?.message || "抽取视频帧失败，请重试");
       }
     } finally {
       if (isAlive() && seq === reqSeq.current) {
-        setExtracting(false);
+        if (silent) {
+          setLivePreviewLoading(false);
+        } else {
+          setExtracting(false);
+        }
       }
     }
+  };
+
+  const clearSeekTimer = () => {
+    if (seekTimerRef.current) {
+      clearTimeout(seekTimerRef.current);
+      seekTimerRef.current = null;
+    }
+  };
+
+  const scheduleSeekPreview = (video, value) => {
+    latestSeekRef.current = value;
+    reqSeq.current += 1;
+    clearSeekTimer();
+    seekTimerRef.current = setTimeout(() => {
+      seekTimerRef.current = null;
+      extractFrame(video, latestSeekRef.current, () => true, { silent: true });
+    }, 140);
+  };
+
+  const handleSeekChange = (event) => {
+    const value = Number(event.target.value);
+    setSeekSec(value);
+    latestSeekRef.current = value;
+    scheduleSeekPreview(activeVideo, value);
+  };
+
+  const handleSeekCommit = () => {
+    clearSeekTimer();
+    extractFrame(activeVideo, latestSeekRef.current, () => true, { silent: true });
   };
 
   useEffect(() => {
@@ -170,10 +273,182 @@ export default function VideoFrameCoverModal({
     const dpr = window.devicePixelRatio || 1;
     canvas.width = Math.round(size.w * dpr);
     canvas.height = Math.round(size.h * dpr);
-    drawCover(canvas.getContext("2d"), canvas.width, canvas.height, img, spec);
-  }, [spec, img, size]);
+    drawCover(
+      canvas.getContext("2d"),
+      canvas.width,
+      canvas.height,
+      img,
+      spec,
+      fitMode,
+    );
+  }, [fitMode, spec, img, size]);
 
   if (!open) return null;
+
+  const clamp01 = (value) => Math.min(1, Math.max(0, value));
+  const bytesToBase64 = (bytes) => {
+    let binary = "";
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return btoa(binary);
+  };
+  const base64ToBytes = (raw) => {
+    const binary = atob(String(raw || ""));
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return bytes;
+  };
+  const boxPoint = (event) => {
+    const rect = frameRef.current.getBoundingClientRect();
+    return {
+      x: clamp01((event.clientX - rect.left) / rect.width),
+      y: clamp01((event.clientY - rect.top) / rect.height),
+    };
+  };
+  const handleBoxPointerDown = (event) => {
+    if (!textRemoveMode || inpaintBusy || !img) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const point = boxPoint(event);
+    boxDragRef.current = { pointerId: event.pointerId };
+    event.currentTarget.setPointerCapture?.(event.pointerId);
+    setTextBoxDraft({ x1: point.x, y1: point.y, x2: point.x, y2: point.y });
+  };
+  const handleBoxPointerMove = (event) => {
+    if (!boxDragRef.current || boxDragRef.current.pointerId !== event.pointerId) return;
+    const point = boxPoint(event);
+    setTextBoxDraft((prev) =>
+      prev ? { ...prev, x2: point.x, y2: point.y } : prev,
+    );
+  };
+  const handleBoxPointerUp = (event) => {
+    if (!boxDragRef.current || boxDragRef.current.pointerId !== event.pointerId) return;
+    boxDragRef.current = null;
+    event.currentTarget.releasePointerCapture?.(event.pointerId);
+    const point = boxPoint(event);
+    setTextBoxDraft((prev) => {
+      if (!prev) return null;
+      const x = Math.min(prev.x1, point.x);
+      const y = Math.min(prev.y1, point.y);
+      const w = Math.abs(point.x - prev.x1);
+      const h = Math.abs(point.y - prev.y1);
+      if (w > 0.004 && h > 0.004) {
+        setTextBoxes((boxes) => [...boxes, { x, y, width: w, height: h }]);
+      }
+      return null;
+    });
+  };
+  const renderBaseCanvasForInpaint = () => {
+    if (!img) return null;
+    let outW = 1920;
+    if (usingCustomImage && img.naturalWidth > 0 && img.naturalHeight > 0) {
+      outW = Math.max(960, Math.min(1920, img.naturalWidth));
+    }
+    const outH = Math.round(outW / aspectRatio);
+    const canvas = document.createElement("canvas");
+    canvas.width = outW;
+    canvas.height = outH;
+    const ctx = canvas.getContext("2d");
+    drawCover(ctx, outW, outH, img, { ...spec, blocks: [] }, fitMode);
+    return { canvas, ctx, outW, outH };
+  };
+  const handleImportModels = async () => {
+    if (importingModel || inpaintBusy) return;
+    try {
+      const selected = await openDialog({
+        multiple: true,
+        directory: false,
+        filters: [
+          { name: "去字模型（ONNX / ZIP）", extensions: ["onnx", "zip"] },
+        ],
+      });
+      const paths = Array.isArray(selected)
+        ? selected
+        : typeof selected === "string"
+          ? [selected]
+          : [];
+      if (!paths.length) return;
+      setImportingModel(true);
+      setInpaintMessage("正在导入模型…");
+      const imported = await invokeCommand("submission_import_inpaint_models", {
+        paths,
+      });
+      const engines = await invokeCommand("submission_inpaint_engines");
+      const list = Array.isArray(engines) ? engines : [];
+      setInpaintEngines(list);
+      setInpaintEngine((prev) =>
+        list.some((item) => item.id === prev && item.available)
+          ? prev
+          : list.find((item) => item.available)?.id || "",
+      );
+      setInpaintMessage(
+        `已导入模型：${(imported || []).join("、")}，可直接选择使用`,
+      );
+    } catch (error) {
+      setInpaintMessage(error?.message || "导入模型失败");
+    } finally {
+      setImportingModel(false);
+    }
+  };
+
+  const handleInpaint = async () => {
+    if (inpaintBusy || !img) return;
+    if (!textBoxes.length) {
+      setInpaintMessage("请先在左侧画面上拖动框选要移除的文字区域");
+      return;
+    }
+    if (!inpaintEngine) {
+      setInpaintMessage("未检测到可用的去字模型，请先安装模型");
+      return;
+    }
+    setInpaintBusy(true);
+    setInpaintMessage("正在修复，请稍候…");
+    try {
+      const base = renderBaseCanvasForInpaint();
+      if (!base) throw new Error("当前没有可修复的封面底图");
+      const imageData = base.ctx.getImageData(0, 0, base.outW, base.outH);
+      const rgbaBase64 = bytesToBase64(new Uint8Array(imageData.data.buffer));
+      const resultBase64 = await invokeCommand("submission_inpaint_image", {
+        request: {
+          width: base.outW,
+          height: base.outH,
+          rgbaBase64,
+          boxes: textBoxes,
+          engine: inpaintEngine,
+        },
+      });
+      const outBytes = base64ToBytes(resultBase64);
+      if (outBytes.length !== base.outW * base.outH * 4) {
+        throw new Error("修复结果尺寸不匹配");
+      }
+      const outCanvas = document.createElement("canvas");
+      outCanvas.width = base.outW;
+      outCanvas.height = base.outH;
+      const outCtx = outCanvas.getContext("2d");
+      outCtx.putImageData(
+        new ImageData(new Uint8ClampedArray(outBytes), base.outW, base.outH),
+        0,
+        0,
+      );
+      const dataUrl = outCanvas.toDataURL("image/jpeg", 0.92);
+      const loaded = await loadImage(dataUrl);
+      setImg(loaded);
+      setUsingCustomImage(true);
+      setFitMode("cover");
+      setFrameInfo(null);
+      setTextBoxes([]);
+      setTextBoxDraft(null);
+      setInpaintMessage("修复完成，可继续框选其他文字或直接确认封面");
+    } catch (error) {
+      setInpaintMessage(error?.message || "文字修复失败");
+    } finally {
+      setInpaintBusy(false);
+    }
+  };
 
   const blocks = spec.blocks || [];
   const block = blocks[sel];
@@ -239,32 +514,28 @@ export default function VideoFrameCoverModal({
     drag.current = null;
   };
 
-  // 画布比例：本地裁剪图（通常 16:10）按其真实比例展示与导出，视频帧按 16:9 展示与导出
-  const canvasRatio =
-    usingCustomImage && img?.naturalWidth > 0 && img?.naturalHeight > 0
-      ? img.naturalWidth / img.naturalHeight
-      : 16 / 9;
+  // 画布比例：统一按目标封面比例（16:9 / 4:3）展示与导出，自定义底图也会居中裁切到该比例
+  const canvasRatio = aspectRatio;
 
   const handleConfirm = async () => {
-    if (!img || uploading || extracting) return;
+    if (!img || uploading || extracting || livePreviewLoading || inpaintBusy) return;
     await ensureCoverFonts();
     let outW = 1920;
-    let outH = 1080;
     if (usingCustomImage && img.naturalWidth > 0 && img.naturalHeight > 0) {
       outW = Math.max(960, Math.min(1920, img.naturalWidth));
-      outH = Math.round(outW / (img.naturalWidth / img.naturalHeight));
     }
+    const outH = Math.round(outW / aspectRatio);
     const canvas = document.createElement("canvas");
     canvas.width = outW;
     canvas.height = outH;
-    drawCover(canvas.getContext("2d"), outW, outH, img, spec);
+    drawCover(canvas.getContext("2d"), outW, outH, img, spec, fitMode);
     const dataUrl = canvas.toDataURL("image/jpeg", 0.92);
     await onConfirm?.({ dataUrl, width: outW, height: outH });
   };
 
   const modal = (
     <div className="fixed inset-0 z-[120] flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs">
-      <div className="flex max-h-[92vh] w-full max-w-[940px] flex-col overflow-hidden rounded-2xl bg-white shadow-2xl ring-1 ring-black/10">
+      <div className="flex max-h-[92vh] w-full max-w-[1120px] flex-col overflow-hidden rounded-2xl bg-white shadow-2xl ring-1 ring-black/10">
         {/* 顶部标题栏 */}
         <div className="flex items-center justify-between border-b border-black/10 px-5 py-3">
           <div>
@@ -388,27 +659,44 @@ export default function VideoFrameCoverModal({
                     );
                   })
                 : null}
+              {textRemoveMode ? (
+                <div
+                  className="absolute inset-0 z-20 cursor-crosshair touch-none"
+                  onPointerDown={handleBoxPointerDown}
+                  onPointerMove={handleBoxPointerMove}
+                  onPointerUp={handleBoxPointerUp}
+                  onPointerCancel={handleBoxPointerUp}
+                >
+                  {textBoxes.map((box, index) => (
+                    <div
+                      key={index}
+                      className="pointer-events-none absolute border-2 border-rose-400 bg-rose-500/20"
+                      style={{
+                        left: `${box.x * 100}%`,
+                        top: `${box.y * 100}%`,
+                        width: `${box.width * 100}%`,
+                        height: `${box.height * 100}%`,
+                      }}
+                    >
+                      <span className="absolute -left-0.5 -top-5 rounded bg-rose-500 px-1 text-[10px] text-white">
+                        框 {index + 1}
+                      </span>
+                    </div>
+                  ))}
+                  {textBoxDraft ? (
+                    <div
+                      className="pointer-events-none absolute border-2 border-dashed border-rose-300 bg-rose-400/15"
+                      style={{
+                        left: `${Math.min(textBoxDraft.x1, textBoxDraft.x2) * 100}%`,
+                        top: `${Math.min(textBoxDraft.y1, textBoxDraft.y2) * 100}%`,
+                        width: `${Math.abs(textBoxDraft.x2 - textBoxDraft.x1) * 100}%`,
+                        height: `${Math.abs(textBoxDraft.y2 - textBoxDraft.y1) * 100}%`,
+                      }}
+                    />
+                  ) : null}
+                </div>
+              ) : null}
             </div>
-
-            {!usingCustomImage && frameInfo?.duration ? (
-              <div className="flex items-center gap-2 rounded-lg bg-black/[0.03] px-3 py-2 text-xs text-[var(--muted)]">
-                <span>帧位置</span>
-                <span className="font-mono text-[var(--ink)]">{hms(seekSec)}</span>
-                <input
-                  type="range"
-                  min={0}
-                  max={Math.max(1, Math.floor(frameInfo.duration))}
-                  step={0.5}
-                  value={Math.min(frameInfo.duration, seekSec)}
-                  disabled={extracting}
-                  onChange={(e) => setSeekSec(Number(e.target.value))}
-                  onMouseUp={() => extractFrame(activeVideo, seekSec)}
-                  onTouchEnd={() => extractFrame(activeVideo, seekSec)}
-                  className="flex-1 accent-[#1F5BD8]"
-                />
-                <span className="font-mono">{hms(frameInfo.duration)}</span>
-              </div>
-            ) : null}
 
             {errorMsg ? (
               <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
@@ -419,6 +707,114 @@ export default function VideoFrameCoverModal({
 
           {/* 右侧：与 CoverEditor 一致的文字排版与样式编辑面板 */}
           <div className="space-y-3">
+            <div className="flex items-center justify-between gap-2 rounded-lg bg-black/[0.03] px-3 py-2 text-xs">
+              <span className="text-[var(--muted)]">画面适配</span>
+              <select
+                className="h-8 rounded-md border border-black/10 bg-white px-2 text-xs text-[var(--ink)]"
+                value={fitMode}
+                onChange={(e) => setFitMode(e.target.value)}
+              >
+                <option value="cover">铺满裁切</option>
+                <option value="contain">完整显示（加黑边）</option>
+              </select>
+            </div>
+            <div className="space-y-2 rounded-lg bg-black/[0.03] px-3 py-2 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-[var(--ink)]">去除画面文字</span>
+                <button
+                  type="button"
+                  className={`h-8 rounded-md px-2.5 text-xs font-semibold disabled:opacity-50 ${
+                    textRemoveMode
+                      ? "bg-[#1F5BD8] text-white"
+                      : "border border-black/10 bg-white text-[var(--ink)]"
+                  }`}
+                  disabled={inpaintBusy || !img}
+                  onClick={() => {
+                    setTextRemoveMode((prev) => !prev);
+                    setTextBoxDraft(null);
+                    setInpaintMessage("");
+                  }}
+                >
+                  {textRemoveMode ? "退出框选" : "手动框选文字"}
+                </button>
+              </div>
+              <div className="text-[11px] leading-relaxed text-[var(--muted)]">
+                {textRemoveMode
+                  ? "在左侧画面上拖动框选要移除的文字，可画多个框；再选择修复引擎开始修复。"
+                  : "用于去除源视频自带的字幕、艺术字或水印，需手动框选文字区域。"}
+              </div>
+              {textRemoveMode ? (
+                <>
+                  <div className="flex items-center gap-2">
+                    <span className="flex-none text-[var(--muted)]">修复引擎</span>
+                    <select
+                      className="h-8 min-w-0 flex-1 rounded-md border border-black/10 bg-white px-2 text-xs text-[var(--ink)]"
+                      value={inpaintEngine}
+                      disabled={inpaintBusy || importingModel || !inpaintEngines.length}
+                      onChange={(e) => setInpaintEngine(e.target.value)}
+                    >
+                      {!inpaintEngines.length ? (
+                        <option value="">未安装去字模型</option>
+                      ) : null}
+                      {inpaintEngines.map((engine) => (
+                        <option
+                          key={engine.id}
+                          value={engine.id}
+                          disabled={!engine.available}
+                        >
+                          {engine.label}
+                          {engine.available ? "" : "（未安装）"}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      className={btnCls}
+                      disabled={importingModel || inpaintBusy}
+                      onClick={handleImportModels}
+                    >
+                      {importingModel ? "导入中…" : "导入模型"}
+                    </button>
+                  </div>
+                  {!inpaintEngines.some((item) => item.available) ? (
+                    <div className="text-[11px] text-amber-700">
+                      未检测到去字模型，可下载 .onnx / zip 后点击「导入模型」。
+                    </div>
+                  ) : null}
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      className={btnCls}
+                      disabled={!textBoxes.length || inpaintBusy}
+                      onClick={() => setTextBoxes((boxes) => boxes.slice(0, -1))}
+                    >
+                      撤销上一个框
+                    </button>
+                    <button
+                      type="button"
+                      className={btnCls}
+                      disabled={!textBoxes.length || inpaintBusy}
+                      onClick={() => setTextBoxes([])}
+                    >
+                      清空框选
+                    </button>
+                    <button
+                      type="button"
+                      className="h-8 rounded-md bg-[#1F5BD8] px-3 text-xs font-semibold text-white hover:bg-[#1F4FB8] disabled:opacity-50"
+                      disabled={!textBoxes.length || inpaintBusy || !img || !inpaintEngine}
+                      onClick={handleInpaint}
+                    >
+                      {inpaintBusy ? "修复中…" : `开始修复（${textBoxes.length}）`}
+                    </button>
+                  </div>
+                </>
+              ) : null}
+              {inpaintMessage ? (
+                <div className="rounded-md border border-amber-200 bg-amber-50 px-2 py-1 text-[11px] text-amber-800">
+                  {inpaintMessage}
+                </div>
+              ) : null}
+            </div>
             <div className="flex flex-wrap gap-2">
               <select
                 className="h-8 rounded-md border border-black/10 bg-white px-2 text-xs"
@@ -564,6 +960,32 @@ export default function VideoFrameCoverModal({
           </div>
         </div>
 
+        {/* 帧位置进度条：全宽显示，长视频也能精确定位 */}
+        {!usingCustomImage && frameInfo?.duration ? (
+          <div className="mx-5 mb-3 flex items-center gap-3 rounded-lg bg-black/[0.03] px-3 py-2 text-xs text-[var(--muted)]">
+            <span className="flex-none">帧位置</span>
+            <span className="flex-none font-mono text-[var(--ink)]">{hms(seekSec)}</span>
+            <input
+              type="range"
+              aria-label="帧位置"
+              min={0}
+              max={Math.max(1, Math.floor(frameInfo.duration))}
+              step={0.5}
+              value={Math.min(frameInfo.duration, seekSec)}
+              disabled={extracting}
+              onChange={handleSeekChange}
+              onMouseUp={handleSeekCommit}
+              onTouchEnd={handleSeekCommit}
+              onKeyUp={handleSeekCommit}
+              className="min-w-0 flex-1 accent-[#1F5BD8]"
+            />
+            <span className="flex-none font-mono">{hms(frameInfo.duration)}</span>
+            {livePreviewLoading ? (
+              <span className="flex-none text-[10px] text-[var(--muted)]">更新中…</span>
+            ) : null}
+          </div>
+        ) : null}
+
         {/* 底部提交栏 */}
         <div className="flex items-center justify-end gap-2 border-t border-black/10 px-5 py-3">
           <button
@@ -577,10 +999,16 @@ export default function VideoFrameCoverModal({
           <button
             type="button"
             className="h-9 rounded-lg bg-[#1F5BD8] px-5 text-xs font-semibold text-white hover:bg-[#1F4FB8] disabled:opacity-50"
-            disabled={!img || extracting || uploading}
+            disabled={!img || extracting || uploading || livePreviewLoading || inpaintBusy}
             onClick={handleConfirm}
           >
-            {uploading ? "正在上传封面…" : "确认并使用此封面"}
+            {uploading
+              ? "正在上传封面…"
+              : livePreviewLoading
+                ? "正在更新画面…"
+                : inpaintBusy
+                  ? "正在修复文字…"
+                  : "确认并使用此封面"}
           </button>
         </div>
       </div>

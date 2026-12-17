@@ -3,7 +3,8 @@
   "bundle": {
     "resources": [
       "bin/windows/*",
-      "bin/README.txt"
+      "bin/README.txt",
+      "resources/inpaint/*"
     ]
   }
 }

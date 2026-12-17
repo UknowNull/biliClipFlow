@@ -189,7 +189,9 @@ pub async fn submission_edit_submit(
     task.description = request.task.description.clone();
     let next_cover_url = normalize_optional_text(request.task.cover_url.clone());
     let next_cover_data_url = normalize_optional_text(request.task.cover_data_url.clone());
+    let next_cover43_url = normalize_optional_text(request.task.cover43_url.clone());
     task.cover_url = next_cover_url.clone();
+    task.cover43_url = next_cover43_url;
     if let Some(data_url) = next_cover_data_url.as_deref() {
         let stored_path = match save_task_cover_image_from_data_url(&context, &task_id, data_url) {
             Ok(path) => path,
@@ -411,13 +413,19 @@ pub(super) fn build_edit_payload(
     let tags = task.tags.clone().unwrap_or_default();
     let desc = task.description.clone().unwrap_or_default();
     let cover = task.cover_url.clone().unwrap_or_default();
+    let cover43 = task
+        .cover43_url
+        .clone()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| cover.clone());
     let videos = build_submission_videos(parts);
 
     let mut payload = serde_json::json!({
       "aid": aid,
       "videos": videos,
       "cover": cover,
-      "cover43": "",
+      "cover43": cover43,
       "title": task.title,
       "copyright": copyright,
       "tid": task.partition_id,
@@ -471,7 +479,7 @@ pub(super) fn update_submission_task_for_edit(
     .db
     .with_conn(|conn| {
       conn.execute(
-        "UPDATE submission_task SET title = ?1, description = ?2, cover_url = ?3, cover_local_path = ?4, partition_id = ?5, tags = ?6, topic_id = ?7, mission_id = ?8, activity_title = ?9, video_type = ?10, collection_id = ?11, collection_section_id = ?12, segment_prefix = ?13, updated_at = ?14 WHERE task_id = ?15",
+        "UPDATE submission_task SET title = ?1, description = ?2, cover_url = ?3, cover_local_path = ?4, partition_id = ?5, tags = ?6, topic_id = ?7, mission_id = ?8, activity_title = ?9, video_type = ?10, collection_id = ?11, collection_section_id = ?12, segment_prefix = ?13, updated_at = ?14, cover43_url = ?15 WHERE task_id = ?16",
         (
           &task.title,
           task.description.as_deref(),
@@ -487,6 +495,7 @@ pub(super) fn update_submission_task_for_edit(
           task.collection_section_id,
           task.segment_prefix.as_deref(),
           &now,
+          task.cover43_url.as_deref(),
           task_id,
         ),
       )?;
