@@ -23,7 +23,10 @@ const DOWNLOAD_PACKAGES = {
       {
         id: "ffmpeg",
         envKey: "BIN_URL_FFMPEG",
-        urls: ["https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"],
+        urls: [
+          "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
+          "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
+        ],
         provides: ["ffmpeg.exe", "ffprobe.exe"],
       },
       {
@@ -175,6 +178,7 @@ async function downloadPackage(pkg, targetDir) {
       candidateUrls.push(...pkg.urls);
     }
     let downloaded = false;
+    const downloadErrors = [];
     const zipPath = path.join(tempDir, `${pkg.id}.zip`);
     for (const url of candidateUrls) {
       try {
@@ -185,6 +189,7 @@ async function downloadPackage(pkg, targetDir) {
         if (overrideUrl) {
           throw error;
         }
+        downloadErrors.push(`${url}: ${error.message}`);
       }
     }
     if (!downloaded && pkg.githubRelease) {
@@ -193,7 +198,8 @@ async function downloadPackage(pkg, targetDir) {
       downloaded = true;
     }
     if (!downloaded) {
-      throw new Error(`下载失败: ${pkg.id}，可使用 ${pkg.envKey} 指定下载地址`);
+      const detail = downloadErrors.length > 0 ? `（${downloadErrors.join("；")}）` : "";
+      throw new Error(`下载失败: ${pkg.id}${detail}，可使用 ${pkg.envKey} 指定下载地址`);
     }
     await extract(zipPath, { dir: tempDir });
     for (const name of pkg.provides) {
